@@ -1,0 +1,44 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Changelog
+
+Notable changes to RGScan, newest first. Dates are when the version was released.
+
+## [0.1.0] - 2026-12-01 (Phase 0)
+
+Foundation.
+
+- Cargo workspace: `rgscan-core`, `rgscan-files`, `rgscan-metadata`, `rgscan-app`, laid out as
+  in RGView (Slint 1.19, edition 2024, `dist` profile with full LTO).
+- The window opens without a console window on Windows. Renderer: OpenGL (FemtoVG) first, then
+  software, with RGView's check for a renderer that fails before its first frame. The GPU
+  (wgpu) renderer is not included (the maintainer's decision, 2026-11-30).
+- Settings file `settings.json` in the OS config folder (`%APPDATA%\RGScan` on Windows),
+  created on first run. A settings file that cannot be read is kept as a copy, never
+  overwritten.
+- First-run dialog to choose the scans root and the archive root. They must be existing
+  folders, not the same folder and not inside each other; the scans root must not contain
+  RGScan's own folders.
+- Minimal Settings dialog: the two roots and an optional ExifTool to use instead of the
+  bundled one.
+- Application log with `tracing`: rolling files in the OS data folder
+  (`%LOCALAPPDATA%\RGScan\logs` on Windows), 5 MB each, newest three kept. Every ExifTool
+  command and its output are logged.
+- ExifTool runs as one persistent process (`-stay_open`), started in the background. Its
+  version is shown in the status bar. A missing ExifTool or Perl gives a clear message.
+- Scans-root guard: every file write, rename or delete in RGScan is checked against the scans
+  root and refused there, with tests.
+- `replace_own_file`: the only replacing rename, limited to RGScan's own settings, project and
+  log files (the maintainer's decision, 2026-11-30; recorded in CLAUDE.md).
+- GitHub Actions: format, source checks, `cargo deny`, third-party notices, clippy and tests on
+  Windows and Linux; macOS on tags or when started by hand, as in RGView.
+
+### Bundled ExifTool
+
+- **ExifTool 13.64**, downloaded 30 November 2026 via <https://exiftool.org> (the download
+  links point to SourceForge, `https://sourceforge.net/projects/exiftool/files/`). Both files
+  match the SHA-256 sums in exiftool.org's `checksums-13.64.txt`:
+  - Windows 64-bit package `exiftool-13.64_64.zip`:
+    `72c29c44d1e860eebcaefa71692d979af9858fe9a6d7d791a5e7f1dac77804af`
+  - Perl distribution `Image-ExifTool-13.64.tar.gz`:
+    `dcb9f6be1f6705ee826a92d1522e3fec1d0b3749cdc061b03c46873d5fe204fc`
+- Kept in `tools/exiftool/` (see its README for exactly what was kept).

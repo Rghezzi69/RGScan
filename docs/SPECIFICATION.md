@@ -1,0 +1,402 @@
+# RGScan — Specification
+
+Version: 1.0 draft (30 November 2026)
+Licence: GPL-3.0-or-later · Copyright "the RGScan authors"
+Repository: github.com/Rghezzi69/RGScan
+
+---
+
+## 1. Purpose
+
+RGScan prepares scanned analogue photographs for long-term archiving. It is built for one home user digitising a family collection of about 20,000 prints with an Epson FastFoto FF-680W (600 dpi JPEG). It also works with any scanner that produces JPEG, TIFF or PNG files.
+
+For one event at a time, RGScan helps the user to:
+
+- review the scans (front and back) as thumbnails and large previews
+- put them in the right order and leave out rejects
+- correct orientation without recompressing
+- give the event a name, a date (exact, approximate or unknown) and a description
+- calculate a date and time for every photo
+- write that information into each photo's own metadata with ExifTool
+- export renamed archive copies, leaving the original scans untouched
+- produce a permanent processing log
+
+RGScan does **not** change image pixels. Archive files are the original scans, byte for byte in their image data, with new metadata and a new name.
+
+## 2. Core principles
+
+1. **Originals are never modified.** RGScan opens source files read-only. No feature writes to, renames, moves or deletes a source file.
+2. **Nothing is written until Export.** Ordering, exclusions, rotation, dates and event details are stored as settings in a project file. The archive is written only when the user presses Export, after reviewing a full preview.
+3. **The photo carries its own information.** Dates, event name, description, place and source filename are written into standard EXIF/XMP metadata. The project file and logs are a convenience, not the only record.
+4. **Never overwrite silently.** Any existing destination file stops the export for that event until the user resolves it. RGScan never appends "copy", "(1)" or similar.
+5. **Verify everything written.** Every exported file is read back. Its metadata must match what was intended, and its image data must hash identically to the source.
+6. **Repeatable.** The same sources and the same project settings always produce the same filenames and metadata.
+7. **Approved behaviour does not change silently.** Once a phase is approved, later phases may change its behaviour only when asked, and the change must be recorded in CHANGELOG.md with updated tests.
+8. **Cross-platform.** Windows 11 is the primary platform. Linux and macOS builds are produced from the same code.
+
+## 3. Terminology
+
+| Term | Meaning |
+|---|---|
+| **Scan** | A file produced by the scanner. Never modified. |
+| **Photo item** | One physical photograph, made up of its scan files: front (required), enhanced front (`_a`, optional), back (`_b`, optional). |
+| **Scans root** | The folder that holds all scan folders (e.g. `Photo Archive\01 Scans`). |
+| **Archive root** | The folder that holds the exported archive (e.g. `Photo Archive\02 Archive`). |
+| **Event** | A set of photo items from one occasion, holiday or period. Usually it is one scan folder, but it can be split from or merged with other folders (Phase 5). |
+| **Project file** | RGScan's saved settings for one event (order, exclusions, rotations, dates, metadata, export state). |
+| **Date precision** | How much of the date is known: *Exact* (date and time), *Day*, *Month*, *Year* or *Unknown*. |
+| **Anchor** | A photo item given a known date (and optionally a time). Later items count on from it. |
+| **Sequence number** | Four-digit position of a photo item within its event, starting at `0001`. |
+
+## 4. Folder structure
+
+```
+Photo Archive\
+├── 01 Scans\                          ← scans root (FastFoto output; read-only to RGScan)
+│   ├── 2009-06 Queensland Holiday\
+│   │   ├── FastFoto_0001.jpg
+│   │   ├── FastFoto_0001_a.jpg        (enhanced copy, if enabled in FastFoto)
+│   │   ├── FastFoto_0001_b.jpg        (back of photo, if writing was detected)
+│   │   └── …
+│   └── 2010-08-21 Sofia 5th Birthday\
+├── 02 Archive\                        ← archive root (RGScan output)
+│   ├── 2009-06 Queensland Holiday\
+│   │   ├── 2009-06 Queensland Holiday 0001.jpg
+│   │   ├── 2009-06 Queensland Holiday 0001_back.jpg
+│   │   └── …
+│   └── 2010-08-21 Sofia 5th Birthday\
+└── 02 Archive\_RGScan\                ← RGScan data, kept with the archive
+    ├── projects\   (one .rgscan.json per event)
+    └── logs\       (CSV + JSON per export)
+```
+
+- The two roots can be anywhere, including different drives. They are chosen on first run and changed in Settings.
+- The archive root must not be inside the scans root, or the reverse. RGScan refuses this configuration.
+- Project files and logs live under the archive root, so they travel with the archive.
+- There are no Working Files or Viewing Copies folders. The archive files are already JPEGs that any viewer can open.
+- RGScan never deletes scans after export. Whether to keep `01 Scans` once an event is archived is the user's decision, made outside the app.
+
+**Storage estimate:** a 6×4" print at 600 dpi is about 3600 × 2400 px, roughly 3–5 MB as JPEG. 20,000 photos is about 60–100 GB per copy, plus backs and enhanced copies where present.
+
+## 5. Supported files
+
+| Format | Read | Export (metadata only) | Notes |
+|---|---|---|---|
+| JPEG (`.jpg`, `.jpeg`) | ✓ | ✓ | Primary format (FastFoto) |
+| TIFF (`.tif`, `.tiff`) | ✓ | ✓ | |
+| PNG (`.png`) | ✓ | ✓ | Rotation by orientation flag is ignored by some viewers. RGScan warns. |
+
+Other files in a scan folder (e.g. `Thumbs.db`, `.DS_Store`, sidecars, documents) are listed as *ignored* and never touched. Extensions are matched case-insensitively. The archive file keeps the source's extension, normalised to lower case (`.JPG` → `.jpg`, `.jpeg` stays `.jpeg`).
+
+### 5.1 Photo item grouping
+
+Files are grouped into photo items by stem:
+
+| Source file | Role |
+|---|---|
+| `<stem>.<ext>` | Front (original) |
+| `<stem>_a.<ext>` | Front, enhanced by FastFoto |
+| `<stem>_b.<ext>` | Back |
+
+- A `_a` or `_b` file without a matching front is shown with a warning and treated as its own photo item, unless the user excludes it.
+- Grouping can be turned off in Settings for scanners that use `_a`/`_b` differently.
+- The suffix patterns should be confirmed against real FastFoto output during Phase 1 (see §15).
+
+### 5.2 Which front versions are archived
+
+A library setting decides this:
+
+- **Both, if present** (default): original → `…0001.jpg`, enhanced → `…0001_enhanced.jpg`
+- **Original only**
+- **Enhanced if present, otherwise original** (exported as `…0001.jpg`)
+
+The back, if present, is always archived as `…0001_back.jpg`.
+
+## 6. Event folder name parsing
+
+When an event is opened, RGScan suggests an event name and date from the folder name. The user can edit both. Recognised patterns (separators: space, `_` or `-` after the date):
+
+| Folder name | Suggested date | Precision | Event name |
+|---|---|---|---|
+| `2010-08-21 Sofia 5th Birthday` | 21 Aug 2010 | Day | Sofia 5th Birthday |
+| `2009-06 Queensland Holiday` | Jun 2009 | Month | Queensland Holiday |
+| `1987 Christmas` | 1987 | Year | Christmas |
+| `Grandma's 80th` | — | Unknown | Grandma's 80th |
+
+FastFoto's own subject/date subfolder naming should be added to the parser once confirmed with real scans (§15).
+
+## 7. Dating
+
+### 7.1 Event date settings
+
+| Field | Notes |
+|---|---|
+| Precision | Exact / Day / Month / Year / Unknown |
+| Start date | To the chosen precision |
+| Start time | Exact precision only. Otherwise the default time is used. |
+| Default time | 12:00:00. Noon keeps the calendar date safe if any software applies a time-zone shift. Changeable in Settings. |
+| Interval | 1 s, 10 s, 30 s, 1 min (default), 5 min or custom (whole seconds, 1 s – 24 h) |
+
+### 7.2 Calculation
+
+- The first included photo item gets the start date and time. Each later included item gets the previous time plus the interval.
+- Excluded items get no date and no sequence number.
+- **Anchors** (Day and Exact precision only): any item can be given its own date (and optionally a time). Counting restarts from each anchor. Typical use: "first photo from day 3 of the holiday was 16 June".
+- If an anchor is earlier than the time the counting has already reached, that is an error, and export is blocked until it is fixed.
+- Month and Year placeholders (EXIF needs a full date): Month → 1st of the month at the default time; Year → 1 January at the default time. Counting continues from there.
+- Unknown: no capture date is written. Items keep their sequence order.
+- All times are local, with no time-zone offset written. Calculations must be correct across hours, midnight, month ends, 29 February and year ends.
+
+### 7.3 Existing capture dates in the scans
+
+If a scan already has `DateTimeOriginal`, the preview shows it and the item gets a warning. The user chooses, for the event or per item: **Replace** (default once confirmed), **Keep existing**, or **Exclude**. Export is blocked until a choice is made.
+
+FastFoto may store the scan time as the capture date. If samples show this (§15), RGScan detects it and labels it "scan date". Replace is then preselected, but the user still confirms it.
+
+## 8. Filenames
+
+### 8.1 Default template
+
+```
+{date} {event} {seq}{suffix}.{ext}
+```
+
+| Token | Output |
+|---|---|
+| `{date}` | Date at the event's precision: `2009-06-14`, `2009-06`, `2009`, or `Undated` |
+| `{time}` | `HHMM`, 24-hour (optional token, not in the default) |
+| `{event}` | Event name, sanitised |
+| `{seq}` | Four-digit sequence number, `0001`–`9999` |
+| `{suffix}` | empty (front), `_enhanced`, `_back` |
+| `{ext}` | Source extension, lower case |
+
+Examples:
+
+```
+2010-08-21 Sofia 5th Birthday 0001.jpg
+2010-08-21 Sofia 5th Birthday 0001_back.jpg
+2009-06 Queensland Holiday 0042.jpg
+Undated Grandma's 80th 0007.jpg
+```
+
+With anchors across several days, `{date}` uses each item's own date (e.g. `2009-06-16 Queensland Holiday 0043.jpg`).
+
+The time is left out by default, because for most prints it is invented. The sequence number already gives the order. Users who want the time can add `{time}` to the template in Settings.
+
+The archive event folder is named `{date} {event}` using the event's start date at its precision.
+
+### 8.2 Sanitising rules
+
+- Replace `< > : " / \ | ? *` and control characters with nothing (or `-` for `/` and `:`). Collapse repeated spaces.
+- Trim trailing spaces and dots.
+- Avoid Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`9`, `LPT1`–`9`).
+- Keep apostrophes, brackets, accented characters and other Unicode letters.
+- Filename at most 180 characters (the event name is shortened if needed, with a warning). Warn if the full destination path is over 250 characters.
+
+### 8.3 Conflicts
+
+Before export can be approved, the validator checks for:
+
+- duplicate destination names within the event
+- destination files or folders that already exist
+- the same source file in more than one event (Phase 5)
+
+Any conflict is shown in the preview and blocks export.
+
+## 9. Metadata
+
+ExifTool writes and reads all metadata. Every exported file gets:
+
+| Purpose | Tags written | Value |
+|---|---|---|
+| Capture date | `EXIF:DateTimeOriginal`, `EXIF:CreateDate`, `EXIF:ModifyDate`, `XMP-exif:DateTimeOriginal`, `XMP-xmp:CreateDate` | Calculated date/time (omitted if Unknown) |
+| Honest partial date | `XMP-photoshop:DateCreated` | `2009-06-14T12:01:00`, `2009-06` or `2009` (XMP allows truncated dates) |
+| Title | `XMP-dc:Title` | Event name (back: "Event name (back)") |
+| Description | `XMP-dc:Description`, `EXIF:ImageDescription` | Event description, if entered |
+| Event | `XMP-iptcExt:Event` | Event name |
+| Keywords | `XMP-dc:Subject` | Event keywords |
+| Place | `XMP-iptcCore:Location`, `XMP-photoshop:City`, `XMP-photoshop:State`, `XMP-photoshop:Country` | If entered |
+| Source type | `XMP-iptcExt:DigitalSourceType` | IPTC code for a scanned print: `http://cv.iptc.org/newscodes/digitalsourcetype/print` (to be confirmed against the IPTC vocabulary in Phase 4) |
+| Traceability | `XMP-xmpMM:PreservedFileName` | Source filename, e.g. `FastFoto_0001.jpg` |
+| Orientation | `EXIF:Orientation` | Only if the user rotated the item |
+| Creator / copyright | `XMP-dc:Creator`, `XMP-dc:Rights`, `EXIF:Artist`, `EXIF:Copyright` | Optional global settings, empty by default |
+| Date accuracy note | appended to Description: "Date accuracy: month only" | Only if the user ticks the event's "Add date accuracy note" box (off by default) |
+
+Optional settings (off by default):
+- Set file system dates (`FileModifyDate`, and `FileCreateDate` where the OS supports it) to the capture date.
+- Also write legacy IPTC-IIM fields (Keywords, ObjectName, Caption-Abstract), as UTF-8.
+
+All other existing metadata in the scan is preserved.
+
+These fields are chosen so that digiKam, Windows Explorer, Lightroom and phone galleries show the date, title and keywords. digiKam compatibility is checked in Phase 4.
+
+## 10. Export
+
+### 10.1 Per event
+
+1. Validate. The preview must show no errors, and all warnings must be acknowledged.
+2. Check free space on the archive drive: at least 110% of the total source size.
+3. Create the archive event folder. If it already exists, stop.
+4. Export each photo item in sequence order (§10.2).
+5. Write the logs and mark the event as exported in its project file.
+6. Show a summary: files written, warnings, time taken, and a button to open the folder.
+
+### 10.2 Per file
+
+1. Record the source size, modified time and SHA-256.
+2. Run ExifTool with `-o <dest>.rgscan-tmp.<ext>` and the tag arguments. This writes a new file with the new metadata and leaves the source untouched. ExifTool refuses to write over an existing output file.
+3. Read back the temporary file. Every written tag must match. Its `ImageDataHash` must equal the source's (image data unchanged).
+4. Rename the temporary file to its final name without replacing anything. Use the platform's no-replace rename: Windows `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`; Linux `renameat2(RENAME_NOREPLACE)`; macOS `renamex_np(RENAME_EXCL)`. If none is available, check-then-rename. Never use plain `std::fs::rename`, which replaces existing files on Windows.
+5. Confirm the source's size and modified time are unchanged.
+6. Append a log entry.
+
+If any step fails, delete that file's temporary file, record the failure, and stop the export. Files already completed stay in place and are listed.
+
+### 10.3 Interruption and re-export
+
+- The JSON log is appended one line per file as the export runs. After a crash or cancel, **Resume** checks each logged final file (exists, hash matches) and continues from the first unfinished item.
+- After an event has been exported, any change to its project shows "changed since export". Re-exporting needs the old archive event folder to be removed or renamed by the user first. RGScan opens the folder for them but never deletes it.
+
+### 10.4 Processing log
+
+Per export, in `_RGScan\logs\`:
+- `<event folder name> <export timestamp>.csv`, UTF-8 with BOM so Excel opens it correctly
+- `<event folder name> <export timestamp>.jsonl`
+
+Fields: source path, source filename, role (front/enhanced/back), source size, source SHA-256, image data hash, final path, final filename, sequence, precision, assigned date/time, interval, rotation, tags written, existing-date decision, export timestamp, RGScan version, ExifTool version, result, warnings.
+
+## 11. ExifTool integration
+
+- **Bundled.** Windows: the official 64-bit Windows package (`exiftool.exe` plus `exiftool_files\`). macOS/Linux: the Image-ExifTool Perl distribution, run with the system `perl`. A missing Perl gives a clear error. Perl is still shipped with current macOS, but check this on macOS 26.
+- Settings can point to a different ExifTool. The status bar shows the version in use.
+- Run as one persistent process (`-stay_open True -@ -`). Commands are passed as argument lists, never as shell strings. Use `-charset filename=utf8` and UTF-8 argument files, so paths with spaces, apostrophes and accents work on Windows.
+- Reading an event: one batched `-json -n` call for all files in the folder.
+- All commands, output and errors go to the application log. Commands for exports also go into that export's log.
+- Only the `metadata` module talks to ExifTool.
+
+## 12. User interface
+
+Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI crate and version from RGView's `Cargo.toml` and match it, including the OpenGL renderer choice that proved reliable on the maintainer's Windows PC.
+
+### 12.1 Main window
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ RGScan   [Scans root ▾]  [Archive root ▾]                  ⚙ Settings   ?    │
+├───────────────┬───────────────────────────────────────────┬──────────────────┤
+│ EVENTS        │  Thumbnails | Preview table               │ EVENT            │
+│ ● 1987 Xmas   │ ┌────┐┌────┐┌────┐┌────┐┌────┐┌────┐      │ Name  [        ] │
+│ ◐ 2009-06 QLD │ │0001││0002││0003││0004││ ✕  ││0005│      │ Date  [2009-06 ] │
+│ ○ 2010-08-21  │ │ ⟲ b││    ││   b││    ││excl││    │      │ Precision [Month]│
+│   Sofia 5th   │ └────┘└────┘└────┘└────┘└────┘└────┘      │ Interval  [1 min]│
+│ ○ Grandma's   │ ┌────┐┌────┐ …                            │ Description      │
+│               │                                           │ Keywords         │
+│ ○ new         │                                           │ Place            │
+│ ◐ in progress │                                           │──────────────────│
+│ ● exported    │                                           │ SELECTED PHOTO   │
+│ ⚠ changed     │                                           │ source, dates,   │
+│               │                                           │ anchor, warnings │
+├───────────────┴───────────────────────────────────────────┴──────────────────┤
+│ 248 photos · 9 backs · 3 excluded · 0 errors · 2 warnings   [Validate][Export]│
+│ ExifTool 13.xx ✓                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Events list:** scan subfolders, with status icons. Click to open.
+- **Thumbnail grid:** sequence number, a back-present badge (`b`), a rotation badge and an excluded overlay. Drag and drop to reorder, multi-select with Ctrl/Shift.
+- **Preview table:** sequence, source file(s), existing date, new date/time, destination filename(s), status, warning. Sortable for viewing; the order is changed only in the grid.
+- **Large preview:** double-click or Enter. Shows the front with a toggle to the back (`B`) and the enhanced copy (`E`). Uses the arrow keys to move between photos.
+
+### 12.2 Keyboard
+
+| Key | Action |
+|---|---|
+| ← → ↑ ↓ | Move selection |
+| Ctrl+← / Ctrl+→ | Move selected item(s) left / right |
+| Home / End with Ctrl | Move selected to beginning / end |
+| Delete | Exclude / restore |
+| R / Shift+R / Ctrl+R | Rotate right / left / 180° |
+| A | Set selected item as anchor |
+| Enter | Large preview |
+| B / E | Show back / enhanced in large preview |
+| Ctrl+Z / Ctrl+Y | Undo / redo (project edits) |
+
+### 12.3 Thumbnails
+
+- Generated in the background with rayon. The embedded EXIF thumbnail is used first if it is big enough; otherwise the image is decoded and resized.
+- Cached in the OS cache folder, keyed by path, size and modified time. The cache never writes beside the scans.
+- Must stay responsive with 1,000 photos in one event.
+
+## 13. Persistence
+
+- **App settings:** OS config folder (`%APPDATA%\RGScan\settings.json` on Windows). Holds the roots, ExifTool path, defaults, template, front-version policy, creator/copyright and window layout.
+- **Project files:** `_RGScan\projects\<id>.rgscan.json`. Holds the source folder(s), a fingerprint of the folder (names and sizes, so a moved drive is recognised), order, exclusions, rotations, anchors, event fields, existing-date decisions, export state and schema version.
+- Saves happen automatically after each change, atomically (write to a temporary file, then rename).
+
+## 14. Architecture
+
+Cargo workspace, following RGView's layout:
+
+```
+RGScan/
+├── Cargo.toml                 (workspace; dist profile with LTO)
+├── CLAUDE.md
+├── CHANGELOG.md
+├── LICENSE                    (GPL-3.0)
+├── README.md
+├── docs/  SPECIFICATION.md · ROADMAP.md
+├── crates/
+│   ├── rgscan-core/           (no GUI, no I/O except through traits)
+│   │   ├── model.rs           PhotoItem, Event, Project, Settings
+│   │   ├── grouping.rs        _a/_b grouping, natural sort
+│   │   ├── folder_name.rs     folder-name parsing
+│   │   ├── dating.rs          precision, anchors, intervals
+│   │   ├── naming.rs          template, sanitising
+│   │   ├── validate.rs        conflicts, issues
+│   │   └── plan.rs            ExportPlan = list of exact actions
+│   ├── rgscan-metadata/       ExifTool runner (stay_open), tag mapping, read/verify
+│   ├── rgscan-files/          scanning, hashing, no-replace rename, free space, logs
+│   └── rgscan-app/            GUI, thumbnails, workflow controller
+├── tools/exiftool/            bundled ExifTool (Windows + Perl distribution)
+├── tests/samples/             small generated JPEG/TIFF/PNG fixtures
+└── .github/workflows/         build and test on Windows, Linux, macOS
+```
+
+Rules:
+- `rgscan-core` decides *what* should happen and produces an `ExportPlan`. It is pure and fully unit-tested.
+- The GUI never calculates dates, builds filenames, calls ExifTool or touches files directly.
+- Suggested crates: the GUI crate RGView uses, `image`, `fast_image_resize`, `rayon`, `serde`/`serde_json`, `csv`, `sha2`, `chrono`, `directories`, `rfd`, `tracing`, `thiserror`/`anyhow`, `tempfile` (tests).
+- Packaging and licence notices as in RGView: `cargo-packager`, `cargo-about`.
+
+## 15. To confirm with real FastFoto scans (Phase 1)
+
+Get a few sample batches (with backs and enhanced copies on) and confirm:
+1. FastFoto's file naming and the `_a`/`_b` suffixes.
+2. FastFoto's subfolder naming when the subject/date prompt is used.
+3. What metadata FastFoto writes: is `DateTimeOriginal` set to the scan time, and what is the Orientation value?
+4. Whether there is an embedded EXIF thumbnail (affects thumbnail speed).
+
+## 16. Testing
+
+**Unit (rgscan-core):**
+- Dates: every interval option, custom interval, crossing hour/midnight/month end/29 Feb/year end, anchors, anchor-order errors, each precision.
+- Folder names: every pattern in §6, odd separators, apostrophes and brackets.
+- Grouping: front/_a/_b combinations, orphans, case variations, natural sort (`2` before `10`).
+- Naming: template output, sanitising, reserved names, accents, long names, duplicates.
+- Validation: each conflict type blocks export.
+
+**Integration (using the bundled ExifTool and generated fixtures):**
+- Export of JPEG, TIFF and PNG: tags verified, `ImageDataHash` unchanged, source bytes unchanged (SHA-256 before and after).
+- Existing date: keep / replace / exclude.
+- Destination already exists → stop, nothing written.
+- Simulated failure partway through → temporary file removed, resume completes correctly.
+- Paths with spaces, apostrophes and accents.
+- Log contents and CSV opens with correct characters.
+
+CI runs all tests on Windows, Linux and macOS.
+
+## 17. Out of scope
+
+Image editing of any kind (crop, straighten, enhance, restore), multi-photo scan splitting, RAW files, face recognition, automatic event detection, geocoding, direct digiKam database access, network/cloud features.
+
+Pixel editing conflicts with the "keep each scan in its own format" decision for JPEGs. If it is ever wanted, it should be a separate output with its own spec.

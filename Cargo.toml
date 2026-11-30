@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rgscan-app",
+    "crates/rgscan-core",
+    "crates/rgscan-files",
+    "crates/rgscan-metadata",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+rgscan-core = { path = "crates/rgscan-core" }
+rgscan-files = { path = "crates/rgscan-files" }
+rgscan-metadata = { path = "crates/rgscan-metadata" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+# Real paths without Windows' `\\?\` prefix, so they can be shown and compared.
+dunce = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "tracing-log"] }
+# Only for its background writer, so logging never waits for the disk.
+tracing-appender = "0.2"
+rfd = "0.18"
+tempfile = "3"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Thin LTO and the default codegen units for everyday release builds, as in RGView.
+[profile.release]
+lto = "thin"
+
+# The published packages (release workflow): full LTO. Locally it may need `--jobs 1`:
+# `cargo build --profile dist -p rgscan-app --jobs 1`.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

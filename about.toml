@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Third-party notices for the Rust libraries in RGScan, as in RGView. Regenerate after
+# changing dependencies (install once with
+# `cargo install cargo-about --locked --version 0.9.3 --features cli`):
+#   cargo about generate -m crates/rgscan-app/Cargo.toml about.hbs -o crates/rgscan-app/third-party-notices.txt
+# CI checks that the file in the repository is up to date. The accepted licences match the
+# allow list in deny.toml. ExifTool's licence is added in Phase 6 (Help → About).
+
+accepted = [
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "MPL-2.0",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "0BSD",
+]
+
+# Only what goes into the program: no build-only or development dependencies, and only the
+# platforms RGScan is released for.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+]
+# RGScan's own crates (not published) are not third-party libraries.
+private = { ignore = true }

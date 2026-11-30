@@ -1,0 +1,18 @@
+[package]
+name = "rgscan-metadata"
+description = "RGScan's ExifTool runner: the only code that talks to ExifTool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

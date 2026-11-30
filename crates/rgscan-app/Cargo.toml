@@ -1,0 +1,41 @@
+[package]
+name = "rgscan-app"
+description = "RGScan: prepares scanned photographs for archiving"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rgscan"
+path = "src/main.rs"
+
+[dependencies]
+rgscan-core.workspace = true
+rgscan-files.workspace = true
+rgscan-metadata.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+rfd.workspace = true
+# Same Slint as RGView, but only the OpenGL (FemtoVG) and software renderers: no wgpu
+# (the maintainer's decision, 2026-11-30).
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "accessibility",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+    # Parent window for the folder pickers.
+    "raw-window-handle-06",
+] }
+
+[build-dependencies]
+slint-build = "1.19"
+# Version information inside rgscan.exe (Explorer → Properties → Details), as in RGView.
+winresource = { version = "0.1", default-features = false }
+
+[lints]
+workspace = true

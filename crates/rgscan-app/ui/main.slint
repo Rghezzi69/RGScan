@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// RGScan's main window (SPECIFICATION §12.1). Phase 0: the layout, the two roots in the header,
+// the ExifTool status in the status bar, and the first-run / Settings dialog.
+
+import { Button, LineEdit, Palette } from "std-widgets.slint";
+
+global Colours {
+    out property <color> error: #c42b1c;
+    out property <color> ok: #0f7b0f;
+}
+
+// One of the three main panes, with a heading and a placeholder until later phases fill it.
+component Pane inherits Rectangle {
+    in property <string> heading;
+    in property <string> placeholder;
+    background: Palette.background;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Text {
+            text: root.heading;
+            font-size: 0.85rem;
+            font-weight: 600;
+            color: Palette.foreground.with-alpha(0.7);
+        }
+        Text {
+            text: root.placeholder;
+            wrap: word-wrap;
+            vertical-stretch: 1;
+            vertical-alignment: top;
+            color: Palette.foreground.with-alpha(0.55);
+        }
+    }
+}
+
+// A root shown in the header. Clicking it opens Settings.
+component RootChip inherits Rectangle {
+    in property <string> label;
+    in property <string> path;
+    in property <bool> problem;
+    callback clicked();
+    height: 28px;
+    min-width: 120px;
+    max-width: 460px;
+    horizontal-stretch: 1;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.problem ? Colours.error : Palette.border;
+    background: touch.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
+    accessible-role: button;
+    accessible-label: root.label + ": " + root.path;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            text: root.label;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: Palette.foreground;
+        }
+        Text {
+            text: root.path;
+            overflow: elide;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            color: root.problem ? Colours.error : Palette.foreground;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A labelled folder or file field with a Browse button.
+component PathField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> placeholder;
+    in-out property <string> text;
+    callback browse();
+    callback edited();
+    spacing: 4px;
+    Text {
+        text: root.label;
+        font-weight: 600;
+        color: Palette.foreground;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit {
+            horizontal-stretch: 1;
+            text <=> root.text;
+            placeholder-text: root.placeholder;
+            accessible-label: root.label;
+            edited(t) => { root.edited(); }
+        }
+        Button {
+            text: "Browse…";
+            clicked => { root.browse(); }
+        }
+    }
+    Text {
+        text: root.hint;
+        wrap: word-wrap;
+        font-size: 0.85rem;
+        color: Palette.foreground.with-alpha(0.65);
+    }
+}
+
+// The first-run dialog (choose the two roots) and the Settings dialog (the roots and the
+// ExifTool to use).
+component SettingsOverlay inherits Rectangle {
+    in property <bool> first-run;
+    in-out property <string> scans;
+    in-out property <string> archive;
+    in-out property <string> exiftool;
+    in property <string> problem;
+    in property <bool> valid;
+    callback browse-scans();
+    callback browse-archive();
+    callback browse-exiftool();
+    callback edited();
+    callback ok();
+    callback cancel();
+
+    background: #00000066;
+
+    // Swallow clicks so nothing behind the dialog reacts.
+    TouchArea { }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && !root.first-run) {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    init => { keys.focus(); }
+
+    card := Rectangle {
+        width: min(640px, root.width - 32px);
+        height: layout.preferred-height;
+        border-radius: 8px;
+        background: Palette.alternate-background;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000055;
+        accessible-role: groupbox;
+        accessible-label: root.first-run ? "Welcome to RGScan" : "Settings";
+
+        layout := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+
+            Text {
+                text: root.first-run ? "Welcome to RGScan" : "Settings";
+                font-size: 1.15rem;
+                font-weight: 600;
+                color: Palette.foreground;
+            }
+            if root.first-run: Text {
+                text: "Choose the folder that holds your scans and the folder the archive will go to. RGScan only reads the scans; it never changes, renames, moves or deletes them.";
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            PathField {
+                label: "Scans root";
+                hint: "The folder that holds your scan folders, for example Photo Archive\\01 Scans.";
+                text <=> root.scans;
+                browse => { root.browse-scans(); }
+                edited => { root.edited(); }
+            }
+            PathField {
+                label: "Archive root";
+                hint: "The folder the archive is exported to, for example Photo Archive\\02 Archive. It must not be inside the scans root, or the other way round.";
+                text <=> root.archive;
+                browse => { root.browse-archive(); }
+                edited => { root.edited(); }
+            }
+            if !root.first-run: PathField {
+                label: "ExifTool";
+                placeholder: "Bundled ExifTool";
+                hint: "Leave empty to use the ExifTool that comes with RGScan.";
+                text <=> root.exiftool;
+                browse => { root.browse-exiftool(); }
+                edited => { root.edited(); }
+            }
+            if root.problem != "": Text {
+                text: root.problem;
+                wrap: word-wrap;
+                color: Colours.error;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: root.first-run ? "Quit" : "Cancel";
+                    clicked => { root.cancel(); }
+                }
+                Button {
+                    text: "OK";
+                    primary: true;
+                    enabled: root.valid;
+                    clicked => { root.ok(); }
+                }
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "RGScan";
+    // Fits a 1280 × 800 screen at 200% scaling with the taskbar.
+    preferred-width: 1180px;
+    preferred-height: 680px;
+    min-width: 760px;
+    min-height: 480px;
+    background: Palette.background;
+
+    // Header.
+    in property <string> scans-root-text;
+    in property <string> archive-root-text;
+    in property <bool> scans-root-problem;
+    in property <bool> archive-root-problem;
+
+    // Notices (renderer fallback, settings problems, ExifTool errors), one per line.
+    in property <string> notice;
+
+    // Status bar. exiftool-state: 0 starting, 1 running, 2 failed.
+    in property <string> exiftool-text;
+    in property <int> exiftool-state;
+    in property <string> renderer-name;
+
+    // First-run / Settings dialog.
+    in property <bool> dialog-open;
+    in property <bool> dialog-first-run;
+    in-out property <string> dialog-scans;
+    in-out property <string> dialog-archive;
+    in-out property <string> dialog-exiftool;
+    in property <string> dialog-problem;
+    in property <bool> dialog-valid;
+
+    callback open-settings();
+    callback dismiss-notice();
+    callback browse-scans();
+    callback browse-archive();
+    callback browse-exiftool();
+    callback dialog-edited();
+    callback dialog-ok();
+    callback dialog-cancel();
+
+    VerticalLayout {
+        // Header: name, roots, Settings.
+        Rectangle {
+            background: Palette.alternate-background;
+            HorizontalLayout {
+                padding: 8px;
+                padding-left: 12px;
+                spacing: 10px;
+                Text {
+                    text: "RGScan";
+                    font-size: 1.1rem;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    color: Palette.foreground;
+                }
+                RootChip {
+                    label: "Scans";
+                    path: root.scans-root-text;
+                    problem: root.scans-root-problem;
+                    clicked => { root.open-settings(); }
+                }
+                RootChip {
+                    label: "Archive";
+                    path: root.archive-root-text;
+                    problem: root.archive-root-problem;
+                    clicked => { root.open-settings(); }
+                }
+                Rectangle { horizontal-stretch: 0.0001; }
+                Button {
+                    // Plain text: the default font has no gear symbol. Icons come in Phase 6.
+                    text: "Settings";
+                    clicked => { root.open-settings(); }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Palette.border; }
+
+        if root.notice != "": Rectangle {
+            background: Colours.error.with-alpha(0.12);
+            HorizontalLayout {
+                padding: 8px;
+                padding-left: 12px;
+                spacing: 8px;
+                Text {
+                    text: root.notice;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    color: Palette.foreground;
+                }
+                Button {
+                    text: "Dismiss";
+                    clicked => { root.dismiss-notice(); }
+                }
+            }
+        }
+
+        // Events | Thumbnails | Event details.
+        HorizontalLayout {
+            vertical-stretch: 1;
+            Pane {
+                width: 220px;
+                heading: "EVENTS";
+                placeholder: "The scan folders will be listed here.";
+            }
+            Rectangle { width: 1px; background: Palette.border; }
+            Pane {
+                horizontal-stretch: 1;
+                heading: "THUMBNAILS";
+                placeholder: "Open an event to see its photos.";
+            }
+            Rectangle { width: 1px; background: Palette.border; }
+            Pane {
+                width: 280px;
+                heading: "EVENT";
+                placeholder: "The event's name, date and description will be shown here.";
+            }
+        }
+
+        // Status bar.
+        Rectangle { height: 1px; background: Palette.border; }
+        Rectangle {
+            background: Palette.alternate-background;
+            HorizontalLayout {
+                padding: 6px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 16px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "No event open";
+                        color: Palette.foreground.with-alpha(0.75);
+                    }
+                    Text {
+                        text: root.exiftool-text;
+                        overflow: elide;
+                        color: root.exiftool-state == 2 ? Colours.error
+                            : root.exiftool-state == 1 ? Palette.foreground
+                            : Palette.foreground.with-alpha(0.6);
+                    }
+                }
+                Text {
+                    text: root.renderer-name;
+                    vertical-alignment: bottom;
+                    color: Palette.foreground.with-alpha(0.5);
+                }
+            }
+        }
+    }
+
+    if root.dialog-open: SettingsOverlay {
+        width: root.width;
+        height: root.height;
+        first-run: root.dialog-first-run;
+        scans <=> root.dialog-scans;
+        archive <=> root.dialog-archive;
+        exiftool <=> root.dialog-exiftool;
+        problem: root.dialog-problem;
+        valid: root.dialog-valid;
+        browse-scans => { root.browse-scans(); }
+        browse-archive => { root.browse-archive(); }
+        browse-exiftool => { root.browse-exiftool(); }
+        edited => { root.dialog-edited(); }
+        ok => { root.dialog-ok(); }
+        cancel => { root.dialog-cancel(); }
+    }
+}
