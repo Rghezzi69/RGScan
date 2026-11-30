@@ -257,12 +257,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("Grandma's 80th — Été");
         std::fs::create_dir_all(&sub).unwrap();
-        let file = sub.join("Sofia's photo Ünïcode 0001.txt");
+        let file = sub.join("Emma's photo Ünïcode 0001.txt");
         std::fs::write(&file, b"not an image").unwrap();
         let mut tool = start();
         let out =
             tool.execute([OsStr::new("-json"), OsStr::new("-FileName"), file.as_os_str()]).unwrap();
-        assert!(out.stdout.contains("Sofia's photo Ünïcode 0001.txt"), "{out:?}");
+        assert!(out.stdout.contains("Emma's photo Ünïcode 0001.txt"), "{out:?}");
     }
 
     #[test]

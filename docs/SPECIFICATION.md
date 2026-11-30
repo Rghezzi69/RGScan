@@ -58,13 +58,13 @@ Photo Archive\
 │   │   ├── FastFoto_0001_a.jpg        (enhanced copy, if enabled in FastFoto)
 │   │   ├── FastFoto_0001_b.jpg        (back of photo, if writing was detected)
 │   │   └── …
-│   └── 2010-08-21 Sofia 5th Birthday\
+│   └── 2010-08-21 Emma 5th Birthday\
 ├── 02 Archive\                        ← archive root (RGScan output)
 │   ├── 2009-06 Queensland Holiday\
 │   │   ├── 2009-06 Queensland Holiday 0001.jpg
 │   │   ├── 2009-06 Queensland Holiday 0001_back.jpg
 │   │   └── …
-│   └── 2010-08-21 Sofia 5th Birthday\
+│   └── 2010-08-21 Emma 5th Birthday\
 └── 02 Archive\_RGScan\                ← RGScan data, kept with the archive
     ├── projects\   (one .rgscan.json per event)
     └── logs\       (CSV + JSON per export)
@@ -118,7 +118,7 @@ When an event is opened, RGScan suggests an event name and date from the folder 
 
 | Folder name | Suggested date | Precision | Event name |
 |---|---|---|---|
-| `2010-08-21 Sofia 5th Birthday` | 21 Aug 2010 | Day | Sofia 5th Birthday |
+| `2010-08-21 Emma 5th Birthday` | 21 Aug 2010 | Day | Emma 5th Birthday |
 | `2009-06 Queensland Holiday` | Jun 2009 | Month | Queensland Holiday |
 | `1987 Christmas` | 1987 | Year | Christmas |
 | `Grandma's 80th` | — | Unknown | Grandma's 80th |
@@ -173,8 +173,8 @@ FastFoto may store the scan time as the capture date. If samples show this (§15
 Examples:
 
 ```
-2010-08-21 Sofia 5th Birthday 0001.jpg
-2010-08-21 Sofia 5th Birthday 0001_back.jpg
+2010-08-21 Emma 5th Birthday 0001.jpg
+2010-08-21 Emma 5th Birthday 0001_back.jpg
 2009-06 Queensland Holiday 0042.jpg
 Undated Grandma's 80th 0007.jpg
 ```
@@ -288,7 +288,7 @@ Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI cra
 │ ● 1987 Xmas   │ ┌────┐┌────┐┌────┐┌────┐┌────┐┌────┐      │ Name  [        ] │
 │ ◐ 2009-06 QLD │ │0001││0002││0003││0004││ ✕  ││0005│      │ Date  [2009-06 ] │
 │ ○ 2010-08-21  │ │ ⟲ b││    ││   b││    ││excl││    │      │ Precision [Month]│
-│   Sofia 5th   │ └────┘└────┘└────┘└────┘└────┘└────┘      │ Interval  [1 min]│
+│   Emma 5th    │ └────┘└────┘└────┘└────┘└────┘└────┘      │ Interval  [1 min]│
 │ ○ Grandma's   │ ┌────┐┌────┐ …                            │ Description      │
 │               │                                           │ Keywords         │
 │ ○ new         │                                           │ Place            │

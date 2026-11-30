@@ -3,6 +3,13 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
+## [Unreleased]
+
+### Docs
+
+- The example birthday event in the specification now uses the name "Emma", and a test path
+  that used the old name is renamed to match. No behaviour change.
+
 ## [0.1.0] - 2026-12-01 (Phase 0)
 
 Foundation.
