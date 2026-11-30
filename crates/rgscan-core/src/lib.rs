@@ -5,6 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod folder_name;
+pub mod grouping;
 pub mod launch;
+pub mod model;
 pub mod paths;
+pub mod scan_metadata;
 pub mod settings;

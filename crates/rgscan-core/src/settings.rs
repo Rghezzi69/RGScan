@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! App settings (SPECIFICATION §13), stored as `settings.json` in the OS config folder.
 //!
-//! Phase 0 holds only the two roots, the ExifTool override and the renderer. Later phases add
-//! their own fields; every field has a default, and unknown fields are ignored, so an older or
-//! newer settings file still loads.
+//! Phase 0 holds the two roots, the ExifTool override and the renderer; Phase 1 adds
+//! grouping. Later phases add their own fields; every field has a default, and unknown fields
+//! are ignored, so an older or newer settings file still loads.
 
 use std::path::PathBuf;
 
@@ -35,6 +35,9 @@ pub struct Settings {
     /// A different ExifTool to use instead of the bundled one.
     pub exiftool_path: Option<PathBuf>,
     pub renderer: RendererChoice,
+    /// Group `_a` (enhanced) and `_b` (back) files with their front (SPECIFICATION §5.1).
+    /// Turned off for scanners that use these suffixes differently.
+    pub group_suffixes: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +48,7 @@ impl Default for Settings {
             archive_root: None,
             exiftool_path: None,
             renderer: RendererChoice::Auto,
+            group_suffixes: true,
         }
     }
 }
@@ -76,6 +80,7 @@ mod tests {
             archive_root: Some(PathBuf::from("E:/Grandma's Archive/Été")),
             exiftool_path: Some(PathBuf::from("C:/tools/exiftool.exe")),
             renderer: RendererChoice::Software,
+            group_suffixes: false,
             ..Settings::default()
         };
         let text = serde_json::to_string_pretty(&s).unwrap();
@@ -94,6 +99,8 @@ mod tests {
         assert_eq!(s.archive_root, None);
         assert_eq!(s.renderer, RendererChoice::OpenGl);
         assert!(s.needs_first_run());
+        // A Phase 0 settings file has no grouping setting: grouping stays on.
+        assert!(s.group_suffixes);
     }
 
     #[test]

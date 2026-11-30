@@ -8,11 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rgscan-core.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+image.workspace = true
 
 [lints]
 workspace = true

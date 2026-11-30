@@ -32,6 +32,11 @@ slint = { version = "1.19", default-features = false, features = [
     "raw-window-handle-06",
 ] }
 
+[dev-dependencies]
+rgscan-samples.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
 [build-dependencies]
 slint-build = "1.19"
 # Version information inside rgscan.exe (Explorer → Properties → Details), as in RGView.

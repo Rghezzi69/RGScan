@@ -9,7 +9,7 @@ copies. The original scans are never changed.
 It is built for a family collection scanned with an Epson FastFoto FF-680W, but works with any
 scanner that produces JPEG, TIFF or PNG files.
 
-**Status:** in development (Phase 0 of the [roadmap](docs/ROADMAP.md)). See the
+**Status:** in development (Phase 1 of the [roadmap](docs/ROADMAP.md)). See the
 [specification](docs/SPECIFICATION.md) for what RGScan will do.
 
 ## Building
@@ -23,6 +23,13 @@ cargo test --workspace
 
 The program is `target/release/rgscan` (`rgscan.exe` on Windows). It uses the ExifTool
 bundled in `tools/exiftool/`. On macOS and Linux, that ExifTool needs the system `perl`.
+
+To try RGScan without real scans, make a sample scans folder that imitates FastFoto's output
+(the folder must be new or empty), then choose it as the scans root:
+
+```
+cargo run -p rgscan-samples -- "C:/RGScan samples/01 Scans"
+```
 
 ## Licence
 

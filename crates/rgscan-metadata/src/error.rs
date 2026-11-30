@@ -22,6 +22,12 @@ pub enum Error {
     Start { program: PathBuf, source: io::Error },
     #[error("ExifTool stopped unexpectedly.{}", if .stderr.is_empty() { String::new() } else { format!(" It reported: {}", .stderr) })]
     Exited { stderr: String },
+    #[error(
+        "ExifTool did not respond within {seconds} seconds, so it was stopped and is being restarted. If the photos are on a slow or disconnected drive, check the drive and try again."
+    )]
+    Timeout { seconds: u64 },
+    #[error("ExifTool's answer could not be read: {0}")]
+    BadOutput(String),
     #[error("ExifTool did not report a version (it printed {0:?}).")]
     NoVersion(String),
     #[error("An ExifTool argument contains a line break, which ExifTool cannot accept: {0:?}")]

@@ -1,36 +1,46 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // RGScan's main window (SPECIFICATION §12.1). Phase 0: the layout, the two roots in the header,
-// the ExifTool status in the status bar, and the first-run / Settings dialog.
+// the ExifTool status in the status bar, and the first-run / Settings dialog. Phase 1: the
+// events list, an opened event's photo items and ignored files, and the suggested name and
+// date.
 
-import { Button, LineEdit, Palette } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ListView, Palette, StandardTableView } from "std-widgets.slint";
 
 global Colours {
     out property <color> error: #c42b1c;
+    out property <color> warning: #9d5d00;
     out property <color> ok: #0f7b0f;
 }
 
-// One of the three main panes, with a heading and a placeholder until later phases fill it.
-component Pane inherits Rectangle {
-    in property <string> heading;
-    in property <string> placeholder;
-    background: Palette.background;
-    VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
-        Text {
-            text: root.heading;
-            font-size: 0.85rem;
-            font-weight: 600;
-            color: Palette.foreground.with-alpha(0.7);
-        }
-        Text {
-            text: root.placeholder;
-            wrap: word-wrap;
-            vertical-stretch: 1;
-            vertical-alignment: top;
-            color: Palette.foreground.with-alpha(0.55);
-        }
-    }
+// One scan folder in the events list. status: 0 new (later phases add the others).
+export struct EventRow {
+    name: string,
+    status: int,
+}
+
+// A section heading in a pane.
+component Heading inherits Text {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: Palette.foreground.with-alpha(0.7);
+}
+
+// A quiet explanatory line.
+component Note inherits Text {
+    wrap: word-wrap;
+    color: Palette.foreground.with-alpha(0.6);
+}
+
+// An event's status, drawn rather than taken from a font (the default font lacks most
+// symbols). New: an empty circle.
+component StatusDot inherits Rectangle {
+    in property <int> status;
+    width: 10px;
+    height: 10px;
+    border-radius: 5px;
+    border-width: 1.5px;
+    border-color: Palette.foreground.with-alpha(0.6);
+    background: transparent;
 }
 
 // A root shown in the header. Clicking it opens Settings.
@@ -110,13 +120,14 @@ component PathField inherits VerticalLayout {
     }
 }
 
-// The first-run dialog (choose the two roots) and the Settings dialog (the roots and the
-// ExifTool to use).
+// The first-run dialog (choose the two roots) and the Settings dialog (the roots, the
+// ExifTool to use, and grouping).
 component SettingsOverlay inherits Rectangle {
     in property <bool> first-run;
     in-out property <string> scans;
     in-out property <string> archive;
     in-out property <string> exiftool;
+    in-out property <bool> grouping;
     in property <string> problem;
     in property <bool> valid;
     callback browse-scans();
@@ -192,6 +203,19 @@ component SettingsOverlay inherits Rectangle {
                 browse => { root.browse-exiftool(); }
                 edited => { root.edited(); }
             }
+            if !root.first-run: VerticalLayout {
+                spacing: 4px;
+                CheckBox {
+                    text: "Group enhanced copies (_a) and backs (_b) with their front";
+                    checked <=> root.grouping;
+                }
+                Text {
+                    text: "Turn this off only if your scanner uses _a and _b in file names for something else.";
+                    wrap: word-wrap;
+                    font-size: 0.85rem;
+                    color: Palette.foreground.with-alpha(0.65);
+                }
+            }
             if root.problem != "": Text {
                 text: root.problem;
                 wrap: word-wrap;
@@ -215,6 +239,77 @@ component SettingsOverlay inherits Rectangle {
     }
 }
 
+// The scan folders, with their status. Click one to open it.
+component EventsPane inherits Rectangle {
+    in property <[EventRow]> events;
+    in property <int> selected;
+    in property <string> message;
+    callback open-event(int);
+    callback refresh();
+    background: Palette.background;
+    VerticalLayout {
+        padding: 12px;
+        padding-right: 4px;
+        spacing: 8px;
+        HorizontalLayout {
+            padding-right: 8px;
+            Heading {
+                text: "EVENTS";
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "Refresh";
+                clicked => { root.refresh(); }
+            }
+        }
+        if root.message != "": Note {
+            text: root.message;
+            vertical-alignment: top;
+        }
+        ListView {
+            vertical-stretch: 1;
+            for event[i] in root.events: Rectangle {
+                height: 30px;
+                border-radius: 4px;
+                background: i == root.selected ? Palette.selection-background
+                    : row-touch.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
+                accessible-role: list-item;
+                accessible-label: event.name;
+                accessible-item-selected: i == root.selected;
+                accessible-action-default => { root.open-event(i); }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        StatusDot { status: event.status; }
+                    }
+                    Text {
+                        text: event.name;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        color: i == root.selected ? Palette.selection-foreground : Palette.foreground;
+                    }
+                }
+                row-touch := TouchArea {
+                    clicked => { root.open-event(i); }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                StatusDot { status: 0; }
+            }
+            Note { text: "new"; }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "RGScan";
     // Fits a 1280 × 800 screen at 200% scaling with the taskbar.
@@ -233,7 +328,26 @@ export component MainWindow inherits Window {
     // Notices (renderer fallback, settings problems, ExifTool errors), one per line.
     in property <string> notice;
 
+    // Events list. events-message explains an empty or missing list.
+    in property <[EventRow]> events;
+    in property <int> selected-event: -1;
+    in property <string> events-message;
+
+    // The opened event. Rows: #, file (the front, or the enhanced copy or back if there is no
+    // front), enhanced and back present (✓), warnings, existing date, its tag, orientation.
+    in property <bool> event-open;
+    in property <bool> event-loading;
+    in property <[[StandardListViewItem]]> item-rows;
+    in property <[[StandardListViewItem]]> ignored-rows;
+    in property <string> photos-message: "Open an event to see its photos.";
+    in property <string> event-folder;
+    in property <string> event-name;
+    in property <string> event-date;
+    in property <string> event-precision;
+    in property <string> event-problem;
+
     // Status bar. exiftool-state: 0 starting, 1 running, 2 failed.
+    in property <string> summary: "No event open";
     in property <string> exiftool-text;
     in property <int> exiftool-state;
     in property <string> renderer-name;
@@ -244,11 +358,14 @@ export component MainWindow inherits Window {
     in-out property <string> dialog-scans;
     in-out property <string> dialog-archive;
     in-out property <string> dialog-exiftool;
+    in-out property <bool> dialog-grouping;
     in property <string> dialog-problem;
     in property <bool> dialog-valid;
 
     callback open-settings();
     callback dismiss-notice();
+    callback open-event(int);
+    callback refresh-events();
     callback browse-scans();
     callback browse-archive();
     callback browse-exiftool();
@@ -256,116 +373,225 @@ export component MainWindow inherits Window {
     callback dialog-ok();
     callback dialog-cancel();
 
-    VerticalLayout {
-        // Header: name, roots, Settings.
-        Rectangle {
-            background: Palette.alternate-background;
-            HorizontalLayout {
-                padding: 8px;
-                padding-left: 12px;
-                spacing: 10px;
-                Text {
-                    text: "RGScan";
-                    font-size: 1.1rem;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                    color: Palette.foreground;
-                }
-                RootChip {
-                    label: "Scans";
-                    path: root.scans-root-text;
-                    problem: root.scans-root-problem;
-                    clicked => { root.open-settings(); }
-                }
-                RootChip {
-                    label: "Archive";
-                    path: root.archive-root-text;
-                    problem: root.archive-root-problem;
-                    clicked => { root.open-settings(); }
-                }
-                Rectangle { horizontal-stretch: 0.0001; }
-                Button {
-                    // Plain text: the default font has no gear symbol. Icons come in Phase 6.
-                    text: "Settings";
-                    clicked => { root.open-settings(); }
-                }
-            }
-        }
-        Rectangle { height: 1px; background: Palette.border; }
+    // Gives the keyboard back to the main window (after the dialog closes), so F5 works.
+    public function focus-main() {
+        keys.focus();
+    }
 
-        if root.notice != "": Rectangle {
-            background: Colours.error.with-alpha(0.12);
-            HorizontalLayout {
-                padding: 8px;
-                padding-left: 12px;
-                spacing: 8px;
-                Text {
-                    text: root.notice;
-                    wrap: word-wrap;
-                    horizontal-stretch: 1;
-                    vertical-alignment: center;
-                    color: Palette.foreground;
-                }
-                Button {
-                    text: "Dismiss";
-                    clicked => { root.dismiss-notice(); }
-                }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.F5 && !root.dialog-open) {
+                root.refresh-events();
+                return accept;
             }
+            reject
         }
 
-        // Events | Thumbnails | Event details.
-        HorizontalLayout {
-            vertical-stretch: 1;
-            Pane {
-                width: 220px;
-                heading: "EVENTS";
-                placeholder: "The scan folders will be listed here.";
-            }
-            Rectangle { width: 1px; background: Palette.border; }
-            Pane {
-                horizontal-stretch: 1;
-                heading: "THUMBNAILS";
-                placeholder: "Open an event to see its photos.";
-            }
-            Rectangle { width: 1px; background: Palette.border; }
-            Pane {
-                width: 280px;
-                heading: "EVENT";
-                placeholder: "The event's name, date and description will be shown here.";
-            }
-        }
-
-        // Status bar.
-        Rectangle { height: 1px; background: Palette.border; }
-        Rectangle {
-            background: Palette.alternate-background;
-            HorizontalLayout {
-                padding: 6px;
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 16px;
-                VerticalLayout {
-                    horizontal-stretch: 1;
+        VerticalLayout {
+            // Header: name, roots, Settings.
+            Rectangle {
+                background: Palette.alternate-background;
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 12px;
+                    spacing: 10px;
                     Text {
-                        text: "No event open";
-                        color: Palette.foreground.with-alpha(0.75);
+                        text: "RGScan";
+                        font-size: 1.1rem;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        color: Palette.foreground;
                     }
-                    Text {
-                        text: root.exiftool-text;
-                        overflow: elide;
-                        color: root.exiftool-state == 2 ? Colours.error
-                            : root.exiftool-state == 1 ? Palette.foreground
-                            : Palette.foreground.with-alpha(0.6);
+                    RootChip {
+                        label: "Scans";
+                        path: root.scans-root-text;
+                        problem: root.scans-root-problem;
+                        clicked => { root.open-settings(); }
+                    }
+                    RootChip {
+                        label: "Archive";
+                        path: root.archive-root-text;
+                        problem: root.archive-root-problem;
+                        clicked => { root.open-settings(); }
+                    }
+                    Rectangle { horizontal-stretch: 0.0001; }
+                    Button {
+                        // Plain text: the default font has no gear symbol. Icons come in Phase 6.
+                        text: "Settings";
+                        clicked => { root.open-settings(); }
                     }
                 }
-                Text {
-                    text: root.renderer-name;
-                    vertical-alignment: bottom;
-                    color: Palette.foreground.with-alpha(0.5);
+            }
+            Rectangle { height: 1px; background: Palette.border; }
+
+            if root.notice != "": Rectangle {
+                background: Colours.error.with-alpha(0.12);
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: root.notice;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        color: Palette.foreground;
+                    }
+                    Button {
+                        text: "Dismiss";
+                        clicked => { root.dismiss-notice(); }
+                    }
+                }
+            }
+
+            // Events | Photos | Event details.
+            HorizontalLayout {
+                vertical-stretch: 1;
+                EventsPane {
+                    width: 240px;
+                    events: root.events;
+                    selected: root.selected-event;
+                    message: root.events-message;
+                    open-event(i) => { root.open-event(i); }
+                    refresh => { root.refresh-events(); }
+                }
+                Rectangle { width: 1px; background: Palette.border; }
+
+                // Photos. Phase 2 adds the thumbnail grid; Phase 1 lists the photo items.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Palette.background;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Heading { text: "PHOTOS"; }
+                        if root.photos-message != "": Note {
+                            text: root.photos-message;
+                            vertical-alignment: top;
+                            vertical-stretch: root.item-rows.length == 0 ? 1 : 0;
+                        }
+                        if root.item-rows.length > 0: StandardTableView {
+                            vertical-stretch: 3;
+                            min-height: 120px;
+                            columns: [
+                                { title: "#", min-width: 56px, horizontal-stretch: 0 },
+                                { title: "File", min-width: 160px, horizontal-stretch: 1 },
+                                { title: "_a", min-width: 64px, horizontal-stretch: 0 },
+                                { title: "_b", min-width: 64px, horizontal-stretch: 0 },
+                                { title: "Warnings", min-width: 280px, horizontal-stretch: 2 },
+                                { title: "Existing date", min-width: 170px, horizontal-stretch: 1 },
+                                { title: "Date from", min-width: 200px, horizontal-stretch: 1 },
+                                { title: "Orientation", min-width: 130px, horizontal-stretch: 0 },
+                            ];
+                            rows: root.item-rows;
+                        }
+                        if root.ignored-rows.length > 0: Heading {
+                            text: "IGNORED (" + root.ignored-rows.length + ") · listed only, never touched";
+                        }
+                        if root.ignored-rows.length > 0: StandardTableView {
+                            vertical-stretch: 1;
+                            min-height: 90px;
+                            max-height: 200px;
+                            columns: [
+                                { title: "Name", min-width: 200px, horizontal-stretch: 1 },
+                                { title: "Why", min-width: 200px, horizontal-stretch: 2 },
+                            ];
+                            rows: root.ignored-rows;
+                        }
+                    }
+                }
+                Rectangle { width: 1px; background: Palette.border; }
+
+                // The event's suggested details. Editing comes in Phase 3.
+                Rectangle {
+                    width: 280px;
+                    background: Palette.background;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        alignment: start;
+                        Heading { text: "EVENT"; }
+                        if !root.event-open: Note {
+                            text: "Open an event to see the name and date suggested by its folder name.";
+                        }
+                        if root.event-open: GridLayout {
+                            spacing: 6px;
+                            Row {
+                                Note { text: "Name"; }
+                                Text {
+                                    text: root.event-name == "" ? "(none)" : root.event-name;
+                                    wrap: word-wrap;
+                                    color: Palette.foreground;
+                                }
+                            }
+                            Row {
+                                Note { text: "Date"; }
+                                Text {
+                                    text: root.event-date == "" ? "(none)" : root.event-date;
+                                    color: Palette.foreground;
+                                }
+                            }
+                            Row {
+                                Note { text: "Precision"; }
+                                Text { text: root.event-precision; color: Palette.foreground; }
+                            }
+                            Row {
+                                Note { text: "Folder"; }
+                                Text {
+                                    text: root.event-folder;
+                                    wrap: word-wrap;
+                                    color: Palette.foreground;
+                                }
+                            }
+                        }
+                        if root.event-open: Note {
+                            text: "Suggested from the folder name.";
+                            font-size: 0.85rem;
+                        }
+                        if root.event-problem != "": Text {
+                            text: root.event-problem;
+                            wrap: word-wrap;
+                            color: Colours.warning;
+                        }
+                    }
+                }
+            }
+
+            // Status bar.
+            Rectangle { height: 1px; background: Palette.border; }
+            Rectangle {
+                background: Palette.alternate-background;
+                HorizontalLayout {
+                    padding: 6px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 16px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text {
+                            text: root.event-loading ? "Opening…" : root.summary;
+                            overflow: elide;
+                            color: Palette.foreground.with-alpha(0.75);
+                        }
+                        Text {
+                            text: root.exiftool-text;
+                            overflow: elide;
+                            color: root.exiftool-state == 2 ? Colours.error
+                                : root.exiftool-state == 1 ? Palette.foreground
+                                : Palette.foreground.with-alpha(0.6);
+                        }
+                    }
+                    Text {
+                        text: root.renderer-name;
+                        vertical-alignment: bottom;
+                        color: Palette.foreground.with-alpha(0.5);
+                    }
                 }
             }
         }
     }
+
+    init => { keys.focus(); }
 
     if root.dialog-open: SettingsOverlay {
         width: root.width;
@@ -374,6 +600,7 @@ export component MainWindow inherits Window {
         scans <=> root.dialog-scans;
         archive <=> root.dialog-archive;
         exiftool <=> root.dialog-exiftool;
+        grouping <=> root.dialog-grouping;
         problem: root.dialog-problem;
         valid: root.dialog-valid;
         browse-scans => { root.browse-scans(); }

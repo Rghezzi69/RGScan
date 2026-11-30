@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! RGScan's file access: app folders, the scans-root guard, RGScan's own files (settings,
-//! launch state, logs) and the scans/archive root check.
+//! launch state, logs), the scans/archive root check, and listing scan folders.
 //!
 //! Every function here that writes, renames or deletes goes through a [`ScansGuard`], so no
 //! code path can change a file under the scans root (CLAUDE.md).
@@ -13,6 +13,7 @@ pub mod launch_store;
 pub mod log_file;
 pub mod own_file;
 pub mod roots;
+pub mod scan;
 pub mod settings_store;
 
 pub use dirs::AppDirs;

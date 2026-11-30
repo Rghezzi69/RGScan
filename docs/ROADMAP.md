@@ -22,6 +22,7 @@ There are no features planned after 1.0. Anything new needs a spec change first.
 - Events list built from the subfolders of the scans root, with status icons (all *new* for now).
 - Open an event: scan files, ignore unsupported files (listed), group into photo items (`_a`/`_b`), natural sort.
 - Read existing metadata for the whole folder in one ExifTool call.
+- ExifTool commands have a time limit (30 s plus 200 ms per file). If ExifTool hangs, the command fails with a clear message and the `-stay_open` process is restarted.
 - Folder-name parsing suggests the event name, date and precision.
 - Confirm the FastFoto behaviour in SPECIFICATION §15 with real sample scans and adjust grouping and parsing if needed.
 
@@ -52,6 +53,7 @@ There are no features planned after 1.0. Anything new needs a spec change first.
 
 - Export pipeline exactly as in SPECIFICATION §10: free-space check, `exiftool -o` to a temporary file, read back and verify, `ImageDataHash` check, no-replace rename, source unchanged check.
 - CSV and JSONL logs. Summary dialog. Open folder.
+- Times in the processing logs (CSV/JSONL) are local time with the UTC offset. The app's debug log stays in UTC.
 - Resume after interruption. "Changed since export" status. The re-export rule.
 - Confirm the `DigitalSourceType` code against the IPTC vocabulary.
 - Check in digiKam (Windows) that dates, titles, descriptions, keywords and place are read correctly. Also check Windows Explorer's Details pane.

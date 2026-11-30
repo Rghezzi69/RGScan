@@ -3,12 +3,43 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
-## [Unreleased]
+## [0.2.0] - Unreleased (Phase 1, awaiting approval)
+
+Library and event loading.
+
+### Added
+
+- Events list: the subfolders of the scans root in natural order, each with its status (all
+  *new* for now). Hidden folders, `$RECYCLE.BIN` and `System Volume Information` are skipped.
+  Refresh button and F5. The list reloads when the scans root changes.
+- Opening an event lists its scans and groups them into photo items: `<name>.<ext>` front,
+  `<name>_a.<ext>` enhanced copy, `<name>_b.<ext>` back, without regard to case. Items are in
+  natural order (`IMG_2` before `IMG_10`). An enhanced copy or back with no front is its own
+  item with a warning; files that would share one place (`0006.jpg` and `0006.tif`) stay
+  separate, each with a warning. Other files, subfolders and links are listed as ignored and
+  never touched.
+- The existing metadata of all of an event's images is read in one ExifTool command. The photo
+  list shows the existing capture date and the tag it came from (`EXIF:DateTimeOriginal`,
+  `XMP-exif:DateTimeOriginal`, `XMP-photoshop:DateCreated`, `IPTC:DateCreated` +
+  `TimeCreated`, or `EXIF:CreateDate`, first found), the orientation if it is not normal, and a
+  warning for a file whose contents are not an image.
+- The event's name, date and precision are suggested from its folder name
+  (`2010-08-21 Emma 5th Birthday`, `2009-06 …`, `1987 …`, or no date).
+- Settings: "Group enhanced copies (_a) and backs (_b) with their front" (on by default;
+  settings files from 0.1.0 keep it on).
+- ExifTool commands have a time limit of 30 seconds plus 200 ms per file. If ExifTool hangs,
+  it is stopped, the command fails with a message, and ExifTool is restarted.
+- `rgscan-samples`, a development tool that makes a sample scans folder imitating FastFoto's
+  output (`cargo run -p rgscan-samples -- "<new folder>"`). What it copies from FastFoto is a
+  guess, to be checked against real scans.
 
 ### Docs
 
 - The example birthday event in the specification now uses the name "Emma", and a test path
   that used the old name is renamed to match. No behaviour change.
+- SPECIFICATION §7.3 lists the tags an existing date is read from; §10.4 says processing logs
+  use local time with the UTC offset; §11 describes the ExifTool time limit. ROADMAP Phase 1
+  and Phase 4 updated to match (the maintainer's decisions, 2026-12-01).
 
 ## [0.1.0] - 2026-12-01 (Phase 0)
 

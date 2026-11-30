@@ -149,7 +149,9 @@ FastFoto's own subject/date subfolder naming should be added to the parser once 
 
 ### 7.3 Existing capture dates in the scans
 
-If a scan already has `DateTimeOriginal`, the preview shows it and the item gets a warning. The user chooses, for the event or per item: **Replace** (default once confirmed), **Keep existing**, or **Exclude**. Export is blocked until a choice is made.
+If a scan already has a capture date, the preview shows it, with the tag it came from, and the item gets a warning. The user chooses, for the event or per item: **Replace** (default once confirmed), **Keep existing**, or **Exclude**. Export is blocked until a choice is made.
+
+The existing date is the first one found in this order: `EXIF:DateTimeOriginal`, `XMP-exif:DateTimeOriginal`, `XMP-photoshop:DateCreated` (may be only a year or month), `IPTC:DateCreated` with `IPTC:TimeCreated`, and `EXIF:CreateDate`. Empty or zero dates count as no date.
 
 FastFoto may store the scan time as the capture date. If samples show this (§15), RGScan detects it and labels it "scan date". Replace is then preselected, but the user still confirms it.
 
@@ -263,6 +265,8 @@ Per export, in `_RGScan\logs\`:
 - `<event folder name> <export timestamp>.csv`, UTF-8 with BOM so Excel opens it correctly
 - `<event folder name> <export timestamp>.jsonl`
 
+Times in these logs (the export timestamp and the per-file times) are local time with the UTC offset, for example `2026-12-01T14:03:12+10:00`. The application's debug log uses UTC.
+
 Fields: source path, source filename, role (front/enhanced/back), source size, source SHA-256, image data hash, final path, final filename, sequence, precision, assigned date/time, interval, rotation, tags written, existing-date decision, export timestamp, RGScan version, ExifTool version, result, warnings.
 
 ## 11. ExifTool integration
@@ -272,6 +276,7 @@ Fields: source path, source filename, role (front/enhanced/back), source size, s
 - Run as one persistent process (`-stay_open True -@ -`). Commands are passed as argument lists, never as shell strings. Use `-charset filename=utf8` and UTF-8 argument files, so paths with spaces, apostrophes and accents work on Windows.
 - Reading an event: one batched `-json -n` call for all files in the folder.
 - All commands, output and errors go to the application log. Commands for exports also go into that export's log.
+- Every command has a time limit: 30 seconds plus 200 ms per file. If ExifTool does not finish in time, it is stopped, the command fails with a clear message, and a new ExifTool process is started.
 - Only the `metadata` module talks to ExifTool.
 
 ## 12. User interface
