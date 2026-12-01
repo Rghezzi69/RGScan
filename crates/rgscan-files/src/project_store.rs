@@ -225,27 +225,30 @@ mod tests {
 
         let mut changed = p.clone();
         changed.items.clear();
-        // The scan folder renamed away.
-        let moved = s.scans.join("renamed");
-        fs::rename(&s.source, &moved).unwrap();
-        let r = s.store.save(&request(&s, changed.clone(), false));
+        // The scan folder is not there (renamed or moved away). The paths are changed rather
+        // than the folders, as RGScan never renames (CLAUDE.md); to RGScan it is the same.
+        let mut gone = request(&s, changed.clone(), false);
+        gone.source_dir = s.scans.join("2009-06 Queensland Holiday (renamed away)");
+        let r = s.store.save(&gone);
         assert!(matches!(r, Err(SaveError::SourceUnavailable(_))), "{r:?}");
         assert_eq!(fs::read(&path).unwrap(), before);
 
         // The whole scans root gone (an unplugged drive).
-        let away = s.scans.with_file_name("01 Scans (unplugged)");
-        fs::rename(&s.scans, &away).unwrap();
-        let r = s.store.save(&request(&s, changed.clone(), false));
+        let unplugged = s.scans.with_file_name("01 Scans (unplugged)");
+        let mut gone = request(&s, changed.clone(), false);
+        gone.source_dir = unplugged.join("2009-06 Queensland Holiday");
+        gone.scans_root = unplugged.clone();
+        let r = s.store.save(&gone);
         assert!(matches!(r, Err(SaveError::SourceUnavailable(_))), "{r:?}");
         assert_eq!(fs::read(&path).unwrap(), before);
         // Not even a first save.
         let other = project("Other", &[]);
-        assert!(s.store.save(&request(&s, other.clone(), true)).is_err());
+        let mut first = request(&s, other.clone(), true);
+        first.scans_root = unplugged;
+        assert!(s.store.save(&first).is_err());
         assert!(!s.store.path_for(&other.id).exists());
 
-        // Back again: saving works.
-        fs::rename(&away, &s.scans).unwrap();
-        fs::rename(&moved, &s.source).unwrap();
+        // Available again: saving works.
         s.store.save(&request(&s, changed, false)).unwrap();
         assert_ne!(fs::read(&path).unwrap(), before);
     }
