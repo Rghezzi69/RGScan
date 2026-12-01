@@ -890,8 +890,10 @@ export component MainWindow inherits Window {
     callback grid-activated(index: int);
     callback grid-dropped(slot: int);
     callback grid-background-pressed();
-    // A right-click on the grid, before its menu is shown: on a tile (its index) or not (-1).
-    callback grid-context(index: int);
+    // A right-click on the grid: on a tile (its index) or not (-1), at (x, y) in the menu's
+    // coordinates. The app updates the selection, waits for the grid to redraw, then calls
+    // show-photo-menu.
+    callback grid-context(index: int, x: length, y: length);
     // Toolbar and menu commands: "exclude", "rotate-right", "rotate-left", "rotate-180",
     // "rotate-reset", the same with "-all", "undo", "redo", "preview".
     callback command(name: string);
@@ -903,6 +905,11 @@ export component MainWindow inherits Window {
     // Gives the keyboard back to the main window (after the dialog closes), so keys work.
     public function focus-main() {
         keys.focus();
+    }
+
+    // Shows the right-click menu at (x, y).
+    public function show-photo-menu(x: length, y: length) {
+        photo-menu.show({ x: x, y: y });
     }
 
     // Scrolls the grid so the given offset is at the top.
@@ -1149,8 +1156,7 @@ export component MainWindow inherits Window {
                                     }
                                     context-requested(i, x, y) => {
                                         keys.focus();
-                                        root.grid-context(i);
-                                        photo-menu.show({ x: x, y: y });
+                                        root.grid-context(i, x, y);
                                     }
                                 }
                             }

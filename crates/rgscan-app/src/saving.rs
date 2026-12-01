@@ -3,9 +3,10 @@
 //!
 //! A save can fail because the event's scan folder or the scans root is unavailable (a drive
 //! unplugged, a folder renamed), and then nothing is written (SPECIFICATION §13). The changes
-//! are kept in [`PendingSaves`] and saved as soon as they can be: RGScan tries again when its
-//! window is activated, on Refresh (F5) and at the next change, and asks before closing while
-//! any are unsaved (the maintainer's decisions, 2026-12-01).
+//! are kept in [`PendingSaves`] and saved as soon as they can be: RGScan tries again every
+//! [`RETRY_INTERVAL`] while any are unsaved, on Refresh (F5), at the next change and when the
+//! event is reopened, and asks before closing while any are unsaved (the maintainer's
+//! decisions, 2026-12-01 and 2026-12-02).
 //!
 //! Every save sent carries a sequence number. Only the result of the latest save of an event
 //! counts, so an older save finishing late can never hide a newer one's failure, and a retry
@@ -16,10 +17,15 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rgscan_core::project::{ProjectFile, project_id};
 use rgscan_files::own_file::OwnFileError;
 use rgscan_files::project_store::{ProjectStore, SaveError, SaveRequest};
+
+/// How often failed saves are tried again while any are unsaved (the maintainer's decision,
+/// 2026-12-02).
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// One project save, for the saver thread.
 #[derive(Debug, Clone)]
@@ -233,6 +239,16 @@ impl PendingSaves {
         self.events.get(event).is_some_and(|t| t.failure.is_some())
     }
 
+    /// Why the event's last save failed, if it did and none has succeeded since.
+    pub fn failure(&self, event: &PathBuf) -> Option<&str> {
+        self.events.get(event).and_then(|t| t.failure.as_deref())
+    }
+
+    /// True if any event's changes are unsaved because a save failed.
+    pub fn any_failed(&self) -> bool {
+        self.events.values().any(|t| t.failure.is_some())
+    }
+
     /// The events whose changes are not saved because a save failed, even if a retry is on
     /// its way: (folder name, reason).
     pub fn unsaved(&self) -> Vec<(String, String)> {
@@ -262,8 +278,13 @@ pub fn close_question(unsaved: &[(String, String)]) -> String {
 /// The notice for a failed save.
 pub fn failed_notice(event: &str, reason: &str) -> String {
     format!(
-        "Changes to {event} haven't been saved because {reason}. They are kept, and saved as soon as they can be: RGScan tries again when its window is activated, on Refresh (F5) and at your next change."
+        "Changes to {event} haven't been saved because {reason}. They are kept, and saved as soon as they can be: RGScan tries again every few seconds, on Refresh (F5) and at your next change."
     )
+}
+
+/// The notice once changes that could not be saved have been saved.
+pub fn saved_notice(event: &str) -> String {
+    format!("Changes to {event} have now been saved.")
 }
 
 /// The start of [`failed_notice`], to remove it once the changes are saved.
@@ -337,7 +358,7 @@ mod tests {
         assert!(reason.starts_with("its scan folder ") && reason.ends_with("is not available"));
         assert_eq!(pending.result(&s.source, sent.seq, r), Outcome::Failed { reason });
         assert!(project_files(&s).is_empty(), "nothing written while the folder is away");
-        assert!(pending.has_failed(&s.source));
+        assert!(pending.has_failed(&s.source) && pending.any_failed());
         let unsaved = pending.unsaved();
         assert_eq!(unsaved.len(), 1);
         assert_eq!(
@@ -365,7 +386,11 @@ mod tests {
             pending.result(&s.source, jobs[0].seq, r),
             Outcome::Saved { after_failure: true }
         );
-        assert!(pending.unsaved().is_empty() && pending.latest(&s.source).is_none());
+        assert!(
+            !pending.any_failed()
+                && pending.unsaved().is_empty()
+                && pending.latest(&s.source).is_none()
+        );
         let files = project_files(&s);
         assert_eq!(files.len(), 1);
         let saved = ProjectFile::from_json(&fs::read(&files[0]).unwrap()).unwrap();

@@ -3,7 +3,7 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
-## [0.3.0] - Unreleased (Phase 2, awaiting approval)
+## [0.3.0] - 2026-12-02 (Phase 2)
 
 Review and ordering.
 
@@ -39,13 +39,24 @@ Review and ordering.
   are added at the end. Nothing is saved while the scan folder or the scans root is
   unavailable (the maintainer's decisions, 2026-12-01).
 - Changes that could not be saved because the folder or root was unavailable are saved
-  automatically once it is reachable again: RGScan tries again when its window is activated,
-  on Refresh (F5), at the next change, and when the event is reopened. Reopening the event
-  before then shows the unsaved changes, not the older file. Closing RGScan with unsaved
-  changes asks first: "Changes to <event> haven't been saved because <reason>. Close
-  anyway?" Saves already under way are finished before RGScan exits (the maintainer's
-  request, 2026-12-01).
+  automatically once it is reachable again: RGScan tries again every 5 seconds while any are
+  unsaved, on Refresh (F5), at the next change, and when the event is reopened. The status
+  stays "Not saved" meanwhile, and the notice is shown again only if the reason changes.
+  Reopening the event before then shows the unsaved changes, not the older file. Closing
+  RGScan with unsaved changes asks first: "Changes to <event> haven't been saved because
+  <reason>. Close anyway?" Saves already under way are finished before RGScan exits (the
+  maintainer's requests, 2026-12-01 and 2026-12-02; a 5-second retry rather than one on
+  window activation, so no unstable Slint feature is needed).
+- The log records why RGScan exits: the window closed, Close anyway, Quit in the first-run
+  dialog, a renderer or event-loop error, or a panic. A panic is logged with its thread,
+  location and a backtrace, and also written straight to `panic.log` in the log folder, in
+  case RGScan ends before the log is written. An exit with no recorded reason is logged as
+  such (the maintainer's request, 2026-12-02).
 - A project file that cannot be read, or that was made by a newer RGScan, is left as it is.
+- Settings and project files that start with a UTF-8 byte-order mark (as Notepad or
+  PowerShell may save them) are read normally. Before, such a settings file was treated as
+  unreadable: a copy was kept and RGScan started as if for the first time (the maintainer's
+  request, 2026-12-02).
 - `rgscan-samples --large` adds a 1,000-photo event.
 - With `RGSCAN_CONFIG_DIR` set, the thumbnail cache is in `<dir>\cache` too.
 
@@ -56,7 +67,9 @@ Review and ordering.
   view.
 - A right-click on a photo that is not selected now selects only that photo before showing
   the menu; on a selected photo, the selection is kept, as in Explorer (the maintainer's
-  request, 2026-12-01).
+  request, 2026-12-01). The menu opens only once the grid shows the new selection;
+  before, the old highlight could stay on screen behind the open menu (the maintainer's
+  request, 2026-12-02).
 - The status bar's photo count no longer includes missing photos; they are counted only as
   "N missing" (the maintainer's request, 2026-12-01).
 - Fixed: opening an event while the grid kept the same size as for the previous one showed
@@ -68,7 +81,8 @@ Review and ordering.
 ### Docs
 
 - SPECIFICATION §12.2 (keys, right-click), §12.3 (worker threads instead of rayon, the cache)
-  and §13 (project file rules, saving once the folder is back); ROADMAP Phase 2.
+  and §13 (project file rules, saving once the folder is back, the byte-order mark, the
+  exit reason in the log); ROADMAP Phase 2.
 - ROADMAP Phase 5: when a folder with no project is opened, look for an unattached project
   with a matching fingerprint and offer to reconnect it (covers renamed event folders).
 - CLAUDE.md: when testing the GUI, screenshots and input must target only RGScan's own

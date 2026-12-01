@@ -15,3 +15,4 @@ pub mod project;
 pub mod scan_metadata;
 pub mod selection;
 pub mod settings;
+pub mod text;

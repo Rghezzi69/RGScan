@@ -272,6 +272,20 @@ mod tests {
     }
 
     #[test]
+    fn a_project_file_with_a_byte_order_mark_is_read() {
+        let s = setup();
+        fs::create_dir_all(s.store.dir()).unwrap();
+        let p = project("2009-06 Queensland Holiday", &["1.jpg", "2.jpg"]);
+        let path = s.store.path_for(&p.id);
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend(p.to_json().as_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let index = s.store.index().unwrap();
+        assert!(index.unreadable.is_empty(), "{:?}", index.unreadable);
+        assert_eq!(index.projects, vec![(path, p)]);
+    }
+
+    #[test]
     fn unreadable_and_newer_files_are_left_alone() {
         let s = setup();
         fs::create_dir_all(s.store.dir()).unwrap();

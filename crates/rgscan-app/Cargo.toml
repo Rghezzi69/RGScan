@@ -32,9 +32,6 @@ slint = { version = "1.19", default-features = false, features = [
     "renderer-software",
     # Parent window for the folder pickers.
     "raw-window-handle-06",
-    # The window's activation, to retry failed project saves (winit 0.30, already used by
-    # the winit backend; no new crates).
-    "unstable-winit-030",
 ] }
 
 [dev-dependencies]

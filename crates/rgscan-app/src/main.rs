@@ -16,6 +16,7 @@ mod app;
 mod event_loader;
 mod event_view;
 mod exiftool_service;
+mod exit_reason;
 mod logging;
 mod renderer;
 mod saving;
@@ -45,8 +46,26 @@ fn main() -> ExitCode {
         }
     };
     let default_hook = std::panic::take_hook();
+    let panic_log = dirs.logs.join("panic.log");
+    let panic_areas = areas.clone();
     std::panic::set_hook(Box::new(move |info| {
-        tracing::error!("panic: {info}");
+        let thread = std::thread::current();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let text = format!(
+            "panic on thread {}: {info}\nbacktrace:\n{backtrace}",
+            thread.name().unwrap_or("unnamed")
+        );
+        tracing::error!("{text}");
+        // The log is written on a background thread, which may not get to write this if the
+        // panic aborts RGScan, so it also goes straight to panic.log.
+        if let Ok(mut f) = rgscan_files::own_file::append_own_file(&panic_areas, &panic_log) {
+            use std::io::Write;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default();
+            let _ = writeln!(f, "[unix time {now}] RGScan {}: {text}", env!("CARGO_PKG_VERSION"));
+        }
         default_hook(info);
     }));
     tracing::info!(
@@ -62,8 +81,18 @@ fn main() -> ExitCode {
     tracing::info!("log folder: {}", dirs.logs.display());
     tracing::info!("cache folder: {}", dirs.cache.display());
 
-    let code = run(dirs, guard, areas);
-    tracing::info!("RGScan exiting ({code:?})");
+    // A panic on the event loop's thread ends RGScan; it is logged here as the exit reason
+    // (the panic hook has already logged the details).
+    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(dirs, guard, areas)))
+        .unwrap_or_else(|_| {
+            exit_reason::set("a panic (see the error above)");
+            ExitCode::FAILURE
+        });
+    let reason = exit_reason::take().unwrap_or_else(|| {
+        "the event loop ended without a recorded reason (not one of RGScan's own close paths)"
+            .into()
+    });
+    tracing::info!("RGScan exiting ({code:?}): {reason}");
     drop(log_guard);
     code
 }
@@ -90,6 +119,7 @@ fn run(dirs: AppDirs, guard: ScansGuard, areas: OwnAreas) -> ExitCode {
     let launch_store = LaunchStateStore::new(&dirs.config, areas);
     let Some(plan) = renderer::select(&launch_store, settings.renderer) else {
         tracing::error!("no renderer could be started");
+        exit_reason::set("no renderer could be started");
         renderer::show_fatal("RGScan could not start any renderer (OpenGL or software).");
         return ExitCode::FAILURE;
     };
@@ -104,7 +134,10 @@ fn run(dirs: AppDirs, guard: ScansGuard, areas: OwnAreas) -> ExitCode {
 
     let window = match MainWindow::new() {
         Ok(w) => w,
-        Err(e) => return renderer::failed_before_first_frame(plan.renderer, &e.to_string()),
+        Err(e) => {
+            exit_reason::set(format!("the window could not be created: {e}"));
+            return renderer::failed_before_first_frame(plan.renderer, &e.to_string());
+        }
     };
     let first_frame = renderer::watch_first_frame(&window, launch_store.clone());
     app::App::install(
@@ -133,10 +166,11 @@ fn run(dirs: AppDirs, guard: ScansGuard, areas: OwnAreas) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) if !first_frame.get() => {
+            exit_reason::set(format!("the renderer failed before its first frame: {e}"));
             renderer::failed_before_first_frame(plan.renderer, &e.to_string())
         }
         Err(e) => {
-            tracing::error!("event loop ended with an error: {e}");
+            exit_reason::set(format!("the event loop ended with an error: {e}"));
             ExitCode::FAILURE
         }
     }

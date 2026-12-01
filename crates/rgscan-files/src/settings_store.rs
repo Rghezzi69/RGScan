@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use rgscan_core::settings::Settings;
+use rgscan_core::text::strip_utf8_bom;
 
 use crate::own_file::{OwnAreas, OwnFileError, create_own_file, replace_own_file};
 
@@ -71,7 +72,7 @@ impl SettingsStore {
                 return LoadOutcome::Unreadable { problem: format!("{}: {e}", path.display()) };
             }
         };
-        let problem = match serde_json::from_slice::<Settings>(&bytes) {
+        let problem = match serde_json::from_slice::<Settings>(strip_utf8_bom(&bytes)) {
             Ok(s) => return LoadOutcome::Loaded(s),
             Err(e) => e.to_string(),
         };
@@ -135,6 +136,22 @@ mod tests {
         };
         s.save(&settings).unwrap();
         assert_eq!(s.load(), LoadOutcome::Loaded(settings));
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_accepted() {
+        let (_d, s) = store();
+        let settings = Settings {
+            scans_root: Some(PathBuf::from("D:/Photo Archive/01 Scans")),
+            ..Settings::default()
+        };
+        s.save(&settings).unwrap();
+        // As saved by Notepad or PowerShell's Out-File.
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend(fs::read(s.path()).unwrap());
+        fs::write(s.path(), &bytes).unwrap();
+        assert_eq!(s.load(), LoadOutcome::Loaded(settings));
+        assert_eq!(fs::read(s.path()).unwrap(), bytes, "the file is not rewritten by reading");
     }
 
     #[test]

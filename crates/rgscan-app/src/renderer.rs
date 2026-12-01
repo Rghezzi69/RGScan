@@ -3,7 +3,7 @@
 //! in `rgscan_core::launch`; this module applies them to Slint and restarts the app if the
 //! renderer fails before the first frame.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -68,8 +68,10 @@ pub fn watch_first_frame(window: &MainWindow, store: LaunchStateStore) -> Rc<Cel
     let notifier = window.window().set_rendering_notifier(move |state, _| {
         if let slint::RenderingState::AfterRendering = state {
             notifier_mark();
+            run_after_frame();
         }
     });
+    FRAMES_REPORTED.set(notifier.is_ok());
     if notifier.is_err() {
         mark();
     }
@@ -107,4 +109,31 @@ pub fn show_fatal(message: &str) {
         .set_description(message)
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
+}
+
+thread_local! {
+    /// True if the renderer reports its frames (not the software renderer).
+    static FRAMES_REPORTED: Cell<bool> = const { Cell::new(false) };
+    /// What to run once the next frame has been drawn.
+    static AFTER_FRAME: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` on the event loop once the next frame has been drawn, so whatever changed has
+/// reached the screen first (for the right-click menu, which stops the window redrawing while
+/// it is open). Returns false, without keeping `f`, if the renderer does not report frames;
+/// the caller then needs its own fallback.
+pub fn after_next_frame(f: impl FnOnce() + 'static) -> bool {
+    if !FRAMES_REPORTED.get() {
+        return false;
+    }
+    AFTER_FRAME.with(|a| a.borrow_mut().push(Box::new(f)));
+    true
+}
+
+fn run_after_frame() {
+    let jobs = AFTER_FRAME.with(|a| std::mem::take(&mut *a.borrow_mut()));
+    for job in jobs {
+        // Outside the rendering, on the next turn of the event loop.
+        slint::Timer::single_shot(std::time::Duration::ZERO, job);
+    }
 }

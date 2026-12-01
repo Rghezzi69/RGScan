@@ -156,7 +156,7 @@ impl ProjectFile {
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+        serde_json::from_slice(crate::text::strip_utf8_bom(bytes)).map_err(|e| e.to_string())
     }
 }
 

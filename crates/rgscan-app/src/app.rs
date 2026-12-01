@@ -34,12 +34,17 @@ use crate::event_view::{
     EventView, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED, ROLE_FRONT, current_items,
 };
 use crate::exiftool_service::{ExifToolService, Status};
+use crate::exit_reason;
+use crate::renderer;
 use crate::saving::{
-    Outcome, PendingSaves, ProjectSaver, SaveJob, SaveResult, close_question, failed_notice,
-    failed_notice_prefix,
+    Outcome, PendingSaves, ProjectSaver, RETRY_INTERVAL, SaveJob, SaveResult, close_question,
+    failed_notice, failed_notice_prefix, saved_notice,
 };
 use crate::thumbnails::{Done, Workers};
 use crate::{DetailRow, EventRow, MainWindow};
+
+/// The longest the right-click menu waits for the grid to draw the new selection.
+const MENU_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 thread_local! {
     static APP: RefCell<Option<Rc<RefCell<App>>>> = const { RefCell::new(None) };
@@ -106,6 +111,13 @@ pub struct App {
     view: Option<EventView>,
     /// The grid's last reported width and height.
     grid_size: (f32, f32),
+    /// Tries failed saves again every [`RETRY_INTERVAL`]; running only while any are unsaved.
+    retry_timer: slint::Timer,
+    /// The right-click menu waiting for the grid to redraw ([`App::grid_context`]), and the
+    /// fallback timer that shows it if no frame is reported.
+    menu_seq: u64,
+    menu_pending: Option<u64>,
+    menu_timer: slint::Timer,
 }
 
 /// What `main` hands to the app.
@@ -210,6 +222,10 @@ impl App {
             opening: 0,
             view: None,
             grid_size: (0.0, 0.0),
+            retry_timer: slint::Timer::default(),
+            menu_seq: 0,
+            menu_pending: None,
+            menu_timer: slint::Timer::default(),
         };
         APP.with(|a| *a.borrow_mut() = Some(Rc::new(RefCell::new(app))));
 
@@ -231,26 +247,18 @@ impl App {
             with_app(move |app| app.edit(|a, sel| a.move_to(sel, slot.max(0) as usize)))
         });
         window.on_grid_background_pressed(|| with_app(App::clear_selection));
-        window.on_grid_context(|i| with_app(move |app| app.grid_context(i)));
-        // The window became the active one again: perhaps a drive was reconnected meanwhile.
-        // From the window itself, whatever has the keyboard focus inside it.
-        {
-            use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
-            window.window().on_winit_window_event(|_, event| {
-                if let WindowEvent::Focused(true) = event {
-                    post(App::retry_saves);
-                }
-                EventResult::Propagate
-            });
-        }
+        window.on_grid_context(|i, x, y| with_app(move |app| app.grid_context(i, x, y)));
         window.on_close_anyway(|| {
-            tracing::info!("closed with unsaved changes");
+            exit_reason::set("Close anyway (with unsaved changes)");
             let _ = slint::quit_event_loop();
         });
         window.on_close_cancelled(|| with_app(App::close_cancelled));
         window.window().on_close_requested(|| {
             let mut response = slint::CloseRequestResponse::HideWindow;
             with_app(|app| response = app.close_requested());
+            if response == slint::CloseRequestResponse::HideWindow {
+                exit_reason::set("the window was closed");
+            }
             response
         });
         window.on_command(|name| with_app(move |app| app.command(&name)));
@@ -761,14 +769,37 @@ impl App {
         }
     }
 
-    /// A right-click, before the menu shows: on a photo outside the selection, select only
-    /// it; on a selected photo or the background, keep the selection.
-    fn grid_context(&mut self, index: i32) {
+    /// A right-click: on a photo outside the selection, select only it; on a selected photo
+    /// or the background, keep the selection. Then show the menu at (x, y), but only once the
+    /// grid has drawn the new selection: the open menu stops the window redrawing, so the old
+    /// highlight would stay on screen behind it.
+    fn grid_context(&mut self, index: i32, x: f32, y: f32) {
         let Some(view) = self.view.as_mut() else { return };
-        let Ok(pos) = usize::try_from(index) else { return };
-        if pos < view.len() {
+        if let Ok(pos) = usize::try_from(index)
+            && pos < view.len()
+        {
             view.selection.context_click(pos);
             self.refresh_grid();
+        }
+        let Some(w) = self.window.upgrade() else { return };
+        self.menu_seq += 1;
+        let seq = self.menu_seq;
+        self.menu_pending = Some(seq);
+        w.window().request_redraw();
+        let show = move || with_app(move |app| app.show_menu(seq, x, y));
+        renderer::after_next_frame(show);
+        // In case no frame is reported (the software renderer) or none comes.
+        self.menu_timer.start(slint::TimerMode::SingleShot, MENU_FALLBACK_DELAY, show);
+    }
+
+    fn show_menu(&mut self, seq: u64, x: f32, y: f32) {
+        if self.menu_pending != Some(seq) {
+            return;
+        }
+        self.menu_pending = None;
+        self.menu_timer.stop();
+        if let Some(w) = self.window.upgrade() {
+            w.invoke_show_photo_menu(x, y);
         }
     }
 
@@ -828,20 +859,14 @@ impl App {
         self.retry_saves();
     }
 
-    /// Sends again every save that failed (on window activation, Refresh / F5, and at a
-    /// change), in case the folder is back.
+    /// Sends again every save that failed (every [`RETRY_INTERVAL`], on Refresh / F5, at a
+    /// change and when the event is reopened), in case the folder is back.
     fn retry_saves(&mut self) {
-        let jobs = self.pending.retry();
-        let open = self.view.as_ref().map(|v| v.loaded.folder.path.clone());
-        for job in jobs {
-            tracing::info!("trying again to save the project of {}", job.event.display());
-            let is_open = open.as_ref() == Some(&job.event);
-            if self.project_saver.send(job)
-                && is_open
-                && let Some(w) = self.window.upgrade()
-            {
-                w.set_save_state("Saving…".into());
-            }
+        // The status stays "Not saved" until a retry succeeds, so it does not flicker every
+        // few seconds.
+        for job in self.pending.retry() {
+            tracing::debug!("trying again to save the project of {}", job.event.display());
+            self.project_saver.send(job);
         }
     }
 
@@ -857,23 +882,32 @@ impl App {
                 self.show_event_rows();
             }
         }
+        let before = self.pending.failure(&event).map(str::to_owned);
         let state = match self.pending.result(&event, seq, result) {
             Outcome::Superseded => return,
             Outcome::Saved { after_failure } => {
                 if after_failure {
                     tracing::info!("the project of {} is saved now", event.display());
                     self.remove_notices(&failed_notice_prefix(&name));
-                    self.add_notice(format!("Changes to {name} have now been saved."));
+                    self.add_notice(saved_notice(&name));
                 }
                 "Saved"
+            }
+            // A retry that fails for the same reason changes nothing, and is not logged or
+            // shown again every few seconds (a dismissed notice stays dismissed).
+            Outcome::Failed { reason } if before.as_deref() == Some(reason.as_str()) => {
+                tracing::debug!("still cannot save the project of {}", event.display());
+                "Not saved"
             }
             Outcome::Failed { reason } => {
                 tracing::warn!("could not save the project of {}: {reason}", event.display());
                 self.remove_notices(&failed_notice_prefix(&name));
+                self.remove_notices(&saved_notice(&name));
                 self.add_notice(failed_notice(&name, &reason));
                 "Not saved"
             }
         };
+        self.update_retry_timer();
         let Some(w) = self.window.upgrade() else { return };
         if is_open {
             w.set_save_state(state.into());
@@ -882,11 +916,25 @@ impl App {
         if w.get_close_question_open() {
             let unsaved = self.pending.unsaved();
             if unsaved.is_empty() {
-                tracing::info!("all changes saved while the close question was open: closing");
+                exit_reason::set(
+                    "the window was closed (the changes were saved while the close question was open)",
+                );
                 let _ = slint::quit_event_loop();
             } else {
                 w.set_close_question(close_question(&unsaved).into());
             }
+        }
+    }
+
+    /// Runs the retry timer while any changes are unsaved, and stops it once all are saved.
+    fn update_retry_timer(&mut self) {
+        let failed = self.pending.any_failed();
+        if failed && !self.retry_timer.running() {
+            self.retry_timer.start(slint::TimerMode::Repeated, RETRY_INTERVAL, || {
+                with_app(App::retry_saves);
+            });
+        } else if !failed && self.retry_timer.running() {
+            self.retry_timer.stop();
         }
     }
 
@@ -1265,6 +1313,7 @@ impl App {
         let Some(w) = self.window.upgrade() else { return };
         if w.get_dialog_first_run() {
             tracing::info!("first-run dialog: Quit");
+            exit_reason::set("Quit in the first-run dialog");
             let _ = slint::quit_event_loop();
         } else {
             w.set_dialog_open(false);
