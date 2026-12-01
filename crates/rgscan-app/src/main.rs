@@ -18,6 +18,7 @@ mod event_view;
 mod exiftool_service;
 mod logging;
 mod renderer;
+mod saving;
 mod thumbnails;
 
 use std::env;

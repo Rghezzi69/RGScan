@@ -328,6 +328,8 @@ Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI cra
 | B / E | Show back / enhanced in large preview |
 | Ctrl+Z / Ctrl+Y | Undo / redo (project edits) |
 
+A right-click on a photo that is not selected selects only that photo, then shows the menu; on a selected photo, the selection is kept (as in Explorer; the maintainer's decision, 2026-12-01).
+
 ### 12.3 Thumbnails
 
 - Generated in the background on a small pool of worker threads (at most four), as in RGView's loader: the visible thumbnails first, then the rest of the event, and the queue is dropped when another event is opened (the maintainer's decision, 2026-12-01; this replaces rayon). The embedded EXIF thumbnail is shown first if it is big enough, then the image is decoded and reduced to 256 pixels on its longer side.
@@ -342,7 +344,7 @@ Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI cra
 - **Project files:** `_RGScan\projects\<id>.rgscan.json`. Holds the source folder(s), a fingerprint of the folder (names and sizes, so a moved drive is recognised), order, exclusions, rotations, anchors, event fields, existing-date decisions, export state and schema version.
   - A project file is created at the first change to an event, not when the event is only opened. `<id>` is the folder name made safe for a file name plus a random suffix; the project is found by the source folder it records (relative to the scans root), not by its file name. An event with a project file is shown as *in progress*.
   - Photo items are known by their main file name. Items are never dropped because their files are missing: a missing item keeps its place, exclusion and rotation, is listed in a notice and shown in the grid as missing, and comes back as it was when its files reappear (the maintainer's decision, 2026-12-01). New files are added at the end.
-  - If the event's scan folder or the scans root is unavailable, the project file is not changed at all (the maintainer's decision, 2026-12-01). Edits stay in memory while RGScan is open, with a notice.
+  - If the event's scan folder or the scans root is unavailable, the project file is not changed at all (the maintainer's decision, 2026-12-01). Edits stay in memory while RGScan is open, with a notice, and are saved automatically as soon as the folder is reachable again: RGScan tries again when its window is activated, on Refresh (F5) and at the next change. Closing RGScan while changes are unsaved asks first: "Changes to <event> haven't been saved because <reason>. Close anyway?" (the maintainer's decisions, 2026-12-01).
   - A project file that cannot be read, or that was made by a newer RGScan, is left as it is.
 - Saves happen automatically after each change, atomically (write to a temporary file, then rename).
 

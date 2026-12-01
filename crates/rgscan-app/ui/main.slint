@@ -315,6 +315,69 @@ component SettingsOverlay inherits Rectangle {
     }
 }
 
+// Asked when RGScan is closed while changes to an event have not been saved.
+component CloseQuestion inherits Rectangle {
+    in property <string> question;
+    callback close-anyway();
+    callback cancel();
+
+    background: #00000066;
+    TouchArea { }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    init => { keys.focus(); }
+
+    Rectangle {
+        width: min(520px, root.width - 32px);
+        height: layout.preferred-height;
+        border-radius: 8px;
+        background: Palette.alternate-background;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000055;
+        accessible-role: groupbox;
+        accessible-label: "Unsaved changes";
+
+        layout := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            Text {
+                text: "Unsaved changes";
+                font-size: 1.15rem;
+                font-weight: 600;
+                color: Palette.foreground;
+            }
+            Text {
+                text: root.question;
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: "Close anyway";
+                    clicked => { root.close-anyway(); }
+                }
+                Button {
+                    text: "Cancel";
+                    primary: true;
+                    clicked => { root.cancel(); }
+                }
+            }
+        }
+    }
+}
 
 // The scan folders, with their status. Click one to open it.
 component EventsPane inherits Rectangle {
@@ -416,7 +479,8 @@ component EventsPane inherits Rectangle {
 
 // The photo grid. Only the tiles near the view are in `tiles`; Rust is told where the view is
 // (`viewport`) and supplies them. Click, Ctrl+click and Shift+click select; dragging a
-// selected tile moves the selection, with a line showing where it will go.
+// selected tile moves the selection, with a line showing where it will go. A right-click asks
+// for the menu (`context-requested`), with the tile under the pointer (or -1) and the position.
 component PhotoGrid inherits Rectangle {
     in property <[Tile]> tiles;
     in property <int> count;
@@ -427,6 +491,7 @@ component PhotoGrid inherits Rectangle {
     callback activated(index: int);
     callback dropped(slot: int);
     callback background-pressed();
+    callback context-requested(index: int, x: length, y: length);
 
     property <int> press-index: -1;
     property <length> press-x;
@@ -435,7 +500,7 @@ component PhotoGrid inherits Rectangle {
     property <int> slot: -1;
 
     public function scroll-to(offset: length) {
-        flick.viewport-y = -max(0px, min(offset, flick.viewport-height - flick.height));
+        flick.content-y = -max(0px, min(offset, flick.content-height - flick.height));
     }
 
     pure function hit(x: length, y: length) -> int {
@@ -476,13 +541,13 @@ component PhotoGrid inherits Rectangle {
 
     flick := Flickable {
         interactive: false;
-        viewport-width: self.width;
-        viewport-height: max(self.height,
+        content-width: self.width;
+        content-height: max(self.height,
             ceil(root.count / max(1, root.columns)) * GridMetrics.pitch-y + 2 * GridMetrics.padding);
-        changed viewport-y => { root.viewport(-self.viewport-y, self.width, self.height); }
-        changed width => { root.viewport(-self.viewport-y, self.width, self.height); }
-        changed height => { root.viewport(-self.viewport-y, self.width, self.height); }
-        init => { root.viewport(-self.viewport-y, self.width, self.height); }
+        changed content-y => { root.viewport(-self.content-y, self.width, self.height); }
+        changed width => { root.viewport(-self.content-y, self.width, self.height); }
+        changed height => { root.viewport(-self.content-y, self.width, self.height); }
+        init => { root.viewport(-self.content-y, self.width, self.height); }
 
         for tile in root.tiles: Rectangle {
             x: GridMetrics.padding + mod(tile.index, max(1, root.columns)) * GridMetrics.pitch-x;
@@ -582,9 +647,16 @@ component PhotoGrid inherits Rectangle {
         }
 
         area := TouchArea {
-            width: flick.viewport-width;
-            height: flick.viewport-height;
+            width: flick.content-width;
+            height: flick.content-height;
             pointer-event(event) => {
+                if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down
+                        && !root.dragging) {
+                    // The position relative to the grid, for the menu.
+                    root.context-requested(root.hit(self.mouse-x, self.mouse-y),
+                        self.mouse-x + flick.content-x, self.mouse-y + flick.content-y);
+                    return;
+                }
                 if (event.button != PointerEventButton.left) {
                     return;
                 }
@@ -634,11 +706,11 @@ component PhotoGrid inherits Rectangle {
         interval: 30ms;
         running: root.dragging;
         triggered => {
-            let y = area.mouse-y + flick.viewport-y;
+            let y = area.mouse-y + flick.content-y;
             if (y < 40px) {
-                flick.viewport-y = min(0px, flick.viewport-y + 24px);
+                flick.content-y = min(0px, flick.content-y + 24px);
             } else if (y > flick.height - 40px) {
-                flick.viewport-y = max(flick.height - flick.viewport-height, flick.viewport-y - 24px);
+                flick.content-y = max(flick.height - flick.content-height, flick.content-y - 24px);
             }
             root.slot = root.slot-at(area.mouse-x, area.mouse-y);
         }
@@ -796,6 +868,12 @@ export component MainWindow inherits Window {
     in property <string> dialog-problem;
     in property <bool> dialog-valid;
 
+    // Closing with unsaved changes.
+    in property <bool> close-question-open;
+    in property <string> close-question;
+    callback close-anyway();
+    callback close-cancelled();
+
     callback open-settings();
     callback dismiss-notice();
     callback open-event(int);
@@ -812,6 +890,8 @@ export component MainWindow inherits Window {
     callback grid-activated(index: int);
     callback grid-dropped(slot: int);
     callback grid-background-pressed();
+    // A right-click on the grid, before its menu is shown: on a tile (its index) or not (-1).
+    callback grid-context(index: int);
     // Toolbar and menu commands: "exclude", "rotate-right", "rotate-left", "rotate-180",
     // "rotate-reset", the same with "-all", "undo", "redo", "preview".
     callback command(name: string);
@@ -832,7 +912,7 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(event) => {
-            if (root.dialog-open) {
+            if (root.dialog-open || root.close-question-open) {
                 return reject;
             }
             if (event.text == Key.F5) {
@@ -992,7 +1072,10 @@ export component MainWindow inherits Window {
                         }
                         Rectangle {
                             vertical-stretch: 1;
-                            ContextMenuArea {
+                            // Shown by the grid's right-click once the tile under the pointer
+                            // has been selected (as in Explorer), so not by itself.
+                            photo-menu := ContextMenuArea {
+                                enabled: false;
                                 Menu {
                                     MenuItem {
                                         title: "Large preview";
@@ -1063,6 +1146,11 @@ export component MainWindow inherits Window {
                                     background-pressed => {
                                         keys.focus();
                                         root.grid-background-pressed();
+                                    }
+                                    context-requested(i, x, y) => {
+                                        keys.focus();
+                                        root.grid-context(i);
+                                        photo-menu.show({ x: x, y: y });
                                     }
                                 }
                             }
@@ -1222,5 +1310,16 @@ export component MainWindow inherits Window {
         edited => { root.dialog-edited(); }
         ok => { root.dialog-ok(); }
         cancel => { root.dialog-cancel(); }
+    }
+
+    if root.close-question-open: CloseQuestion {
+        width: root.width;
+        height: root.height;
+        question: root.close-question;
+        close-anyway => { root.close-anyway(); }
+        cancel => {
+            root.close-cancelled();
+            keys.focus();
+        }
     }
 }

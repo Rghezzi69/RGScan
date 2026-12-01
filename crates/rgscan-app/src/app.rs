@@ -9,8 +9,7 @@
 //! so a result that arrives after the user has moved on is dropped.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
@@ -18,11 +17,10 @@ use std::thread;
 
 use rgscan_core::arrangement::{Arrangement, Side};
 use rgscan_core::paths::CASE_INSENSITIVE;
-use rgscan_core::project::{ProjectFile, project_id, reconcile};
+use rgscan_core::project::reconcile;
 use rgscan_core::selection::Move;
 use rgscan_core::settings::Settings;
-use rgscan_files::own_file::OwnFileError;
-use rgscan_files::project_store::{ProjectStore, SaveError, SaveRequest};
+use rgscan_files::project_store::ProjectStore;
 use rgscan_files::roots::{Roots, validate_roots};
 use rgscan_files::scan::{EventFolder, RootListing, list_scans_root};
 use rgscan_files::settings_store::SettingsStore;
@@ -36,6 +34,10 @@ use crate::event_view::{
     EventView, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED, ROLE_FRONT, current_items,
 };
 use crate::exiftool_service::{ExifToolService, Status};
+use crate::saving::{
+    Outcome, PendingSaves, ProjectSaver, SaveJob, SaveResult, close_question, failed_notice,
+    failed_notice_prefix,
+};
 use crate::thumbnails::{Done, Workers};
 use crate::{DetailRow, EventRow, MainWindow};
 
@@ -77,19 +79,6 @@ pub struct Opened {
     index_problem: Option<String>,
 }
 
-/// One project save, for the saver thread.
-struct SaveJob {
-    /// Which event (its folder path), to match the result to the open event.
-    event: PathBuf,
-    folder_name: String,
-    /// The project file, or None for the first save (the saver picks the name).
-    path: Option<PathBuf>,
-    project: ProjectFile,
-    store: ProjectStore,
-    source_dir: PathBuf,
-    scans_root: PathBuf,
-}
-
 pub struct App {
     window: slint::Weak<MainWindow>,
     dirs: AppDirs,
@@ -97,7 +86,9 @@ pub struct App {
     can_save: bool,
     guard: ScansGuard,
     saver: Sender<Settings>,
-    project_saver: Sender<SaveJob>,
+    project_saver: ProjectSaver,
+    /// Project saves sent and not yet known to have succeeded.
+    pending: PendingSaves,
     exiftool: Option<ExifToolService>,
     workers: Option<Workers>,
     notices: Vec<String>,
@@ -113,6 +104,8 @@ pub struct App {
     open: Option<PathBuf>,
     opening: u64,
     view: Option<EventView>,
+    /// The grid's last reported width and height.
+    grid_size: (f32, f32),
 }
 
 /// What `main` hands to the app.
@@ -137,90 +130,6 @@ fn folder_key(name: &str) -> String {
 
 fn detail_rows(rows: Vec<DetailRow>) -> ModelRc<DetailRow> {
     ModelRc::new(VecModel::from(rows))
-}
-
-/// A random number for project file names.
-fn random_u32() -> u32 {
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos()),
-    );
-    h.finish() as u32
-}
-
-/// The saver thread for project files. Several saves of one event waiting together become
-/// the last one. The first save of an event creates its file under a new name; later saves
-/// replace it.
-fn spawn_project_saver() -> Sender<SaveJob> {
-    let (tx, rx) = mpsc::channel::<SaveJob>();
-    thread::Builder::new()
-        .name("project-saver".into())
-        .spawn(move || {
-            let mut created: HashMap<PathBuf, (PathBuf, String)> = HashMap::new();
-            while let Ok(first) = rx.recv() {
-                let mut jobs = vec![first];
-                jobs.extend(rx.try_iter());
-                let mut last: Vec<SaveJob> = Vec::new();
-                for job in jobs {
-                    last.retain(|j| j.event != job.event);
-                    last.push(job);
-                }
-                for job in last {
-                    let event = job.event.clone();
-                    let result = save_project(&mut created, job);
-                    post(move |app| app.project_saved(event, result));
-                }
-            }
-        })
-        .expect("could not start the project saver");
-    tx
-}
-
-fn save_project(
-    created: &mut HashMap<PathBuf, (PathBuf, String)>,
-    mut job: SaveJob,
-) -> Result<(PathBuf, String), String> {
-    let request = |project: ProjectFile, path: PathBuf, create: bool, job: &SaveJob| SaveRequest {
-        project,
-        path,
-        create,
-        source_dir: job.source_dir.clone(),
-        scans_root: job.scans_root.clone(),
-    };
-    if job.path.is_none()
-        && let Some((path, id)) = created.get(&job.event)
-    {
-        job.path = Some(path.clone());
-        job.project.id = id.clone();
-    }
-    if let Some(path) = job.path.clone() {
-        let id = job.project.id.clone();
-        let r = request(job.project.clone(), path.clone(), false, &job);
-        return match job.store.save(&r) {
-            Ok(()) => {
-                tracing::info!("project saved: {}", path.display());
-                Ok((path, id))
-            }
-            Err(e) => Err(e.to_string()),
-        };
-    }
-    for _ in 0..5 {
-        let id = project_id(&job.folder_name, random_u32());
-        job.project.id = id.clone();
-        let path = job.store.path_for(&id);
-        match job.store.save(&request(job.project.clone(), path.clone(), true, &job)) {
-            Ok(()) => {
-                tracing::info!("project created: {}", path.display());
-                created.insert(job.event.clone(), (path.clone(), id.clone()));
-                return Ok((path, id));
-            }
-            Err(SaveError::Own(OwnFileError::Exists(_))) => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Err("no free project file name was found".into())
 }
 
 /// Is `text` (a key event's text) this key?
@@ -284,7 +193,10 @@ impl App {
             can_save,
             guard,
             saver,
-            project_saver: spawn_project_saver(),
+            project_saver: ProjectSaver::start(|event, seq, result| {
+                post(move |app| app.project_saved(event, seq, result));
+            }),
+            pending: PendingSaves::default(),
             exiftool: Some(exiftool),
             workers: Some(workers),
             notices,
@@ -297,6 +209,7 @@ impl App {
             open: None,
             opening: 0,
             view: None,
+            grid_size: (0.0, 0.0),
         };
         APP.with(|a| *a.borrow_mut() = Some(Rc::new(RefCell::new(app))));
 
@@ -318,6 +231,28 @@ impl App {
             with_app(move |app| app.edit(|a, sel| a.move_to(sel, slot.max(0) as usize)))
         });
         window.on_grid_background_pressed(|| with_app(App::clear_selection));
+        window.on_grid_context(|i| with_app(move |app| app.grid_context(i)));
+        // The window became the active one again: perhaps a drive was reconnected meanwhile.
+        // From the window itself, whatever has the keyboard focus inside it.
+        {
+            use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+            window.window().on_winit_window_event(|_, event| {
+                if let WindowEvent::Focused(true) = event {
+                    post(App::retry_saves);
+                }
+                EventResult::Propagate
+            });
+        }
+        window.on_close_anyway(|| {
+            tracing::info!("closed with unsaved changes");
+            let _ = slint::quit_event_loop();
+        });
+        window.on_close_cancelled(|| with_app(App::close_cancelled));
+        window.window().on_close_requested(|| {
+            let mut response = slint::CloseRequestResponse::HideWindow;
+            with_app(|app| response = app.close_requested());
+            response
+        });
         window.on_command(|name| with_app(move |app| app.command(&name)));
         window.on_key(|text, control, shift| {
             let mut used = false;
@@ -337,12 +272,13 @@ impl App {
         });
     }
 
-    /// Removes the app and stops ExifTool and the thumbnail workers. Call after the event loop
-    /// has ended.
+    /// Removes the app, waits for project saves already sent, and stops ExifTool and the
+    /// thumbnail workers. Call after the event loop has ended.
     pub fn uninstall() {
         let app = APP.with(|a| a.borrow_mut().take());
         if let Some(app) = app {
             let mut app = app.borrow_mut();
+            app.project_saver.finish();
             if let Some(exiftool) = app.exiftool.take() {
                 exiftool.stop();
             }
@@ -440,6 +376,7 @@ impl App {
     /// them have a project file.
     fn refresh_events(&mut self) {
         let Some(w) = self.window.upgrade() else { return };
+        self.retry_saves();
         self.listing += 1;
         let generation = self.listing;
         let Some(root) = self.settings.scans_root.clone() else {
@@ -581,6 +518,11 @@ impl App {
         let grouping = self.settings.group_suffixes;
         let store =
             self.settings.archive_root.as_ref().map(|a| ProjectStore::new(a, self.guard.clone()));
+        // Changes not saved yet (the folder was away) are newer than the file: show them.
+        let unsaved = self
+            .pending
+            .latest(&folder.path)
+            .map(|(project, path)| (project.clone(), path.cloned()));
         tracing::info!("opening {}", folder.path.display());
         thread::spawn(move || {
             let result = load_event(&folder, grouping, |paths| reader.read(paths)).map(|loaded| {
@@ -594,7 +536,7 @@ impl App {
                     None => Default::default(),
                 };
                 let (current, present) = current_items(&loaded);
-                let (saved, project, existed) = match index.find(&folder.name) {
+                let (mut saved, mut project, mut existed) = match index.find(&folder.name) {
                     Some((path, p)) => (
                         p.items.clone(),
                         ProjectLink {
@@ -608,6 +550,14 @@ impl App {
                         (Vec::new(), ProjectLink { can_update: true, ..Default::default() }, false)
                     }
                 };
+                if let Some((unsaved, path)) = unsaved {
+                    saved = unsaved.items;
+                    if project.path.is_none() && path.is_some() {
+                        project.id = Some(unsaved.id);
+                        project.path = path;
+                    }
+                    existed = true;
+                }
                 let reconciled = reconcile(&saved, &current, &present);
                 Opened { loaded, reconciled, project, existed, index_problem }
             });
@@ -677,11 +627,22 @@ impl App {
         w.set_event_precision(s.precision().label().into());
         w.set_event_problem(loaded.metadata_problem.clone().unwrap_or_default().into());
         w.set_can_edit(project.can_update);
+        let unsaved = self.pending.has_failed(&loaded.folder.path);
         w.set_save_state(
-            if existed { "Saved" } else { "Not saved yet: saved after the first change" }.into(),
+            if unsaved {
+                "Not saved"
+            } else if existed {
+                "Saved"
+            } else {
+                "Not saved yet: saved after the first change"
+            }
+            .into(),
         );
 
-        let view = EventView::new(loaded, reconciled, project, generation);
+        let mut view = EventView::new(loaded, reconciled, project, generation);
+        // The grid reports its size only when it changes, so a newly opened event starts
+        // from the size it has now (at the top, where it is scrolled to below).
+        view.set_viewport(0.0, self.grid_size.0, self.grid_size.1);
         w.set_photos_message(
             if view.len() == 0 { "This folder has no JPEG, TIFF or PNG scans." } else { "" }.into(),
         );
@@ -691,6 +652,9 @@ impl App {
         self.request_thumbs();
         if let Some(v) = &self.view {
             tracing::info!("opened {}: {}", v.loaded.folder.path.display(), w.get_summary());
+        }
+        if unsaved {
+            self.retry_saves();
         }
     }
 
@@ -716,21 +680,19 @@ impl App {
             .filter(|e| e.presence == rgscan_core::project::Presence::Missing)
             .count();
         let items = &view.loaded.items;
-        let backs = items.iter().filter(|i| i.back.is_some()).count();
-        let enhanced = items.iter().filter(|i| i.enhanced.is_some()).count();
-        let warnings = items.iter().filter(|i| !i.warnings.is_empty()).count();
-        let mut parts = vec![
-            plural(view.len(), "photo", "photos"),
-            plural(backs, "back", "backs"),
-            format!("{enhanced} enhanced"),
-            format!("{excluded} excluded"),
-        ];
-        if missing > 0 {
-            parts.push(format!("{missing} missing"));
-        }
-        parts.push(format!("{} ignored", view.loaded.ignored.len()));
-        parts.push(plural(warnings, "warning", "warnings"));
-        w.set_summary(parts.join(" · ").into());
+        w.set_summary(
+            summary_text(&Counts {
+                // The grid's items are the files found plus the missing ones.
+                photos: view.len() - missing,
+                backs: items.iter().filter(|i| i.back.is_some()).count(),
+                enhanced: items.iter().filter(|i| i.enhanced.is_some()).count(),
+                excluded,
+                missing,
+                ignored: view.loaded.ignored.len(),
+                warnings: items.iter().filter(|i| !i.warnings.is_empty()).count(),
+            })
+            .into(),
+        );
     }
 
     fn request_thumbs(&self) {
@@ -740,6 +702,7 @@ impl App {
     }
 
     fn grid_viewport(&mut self, offset: f32, width: f32, height: f32) {
+        self.grid_size = (width, height);
         let Some(view) = self.view.as_mut() else { return };
         view.set_viewport(offset, width, height);
         self.refresh_tiles();
@@ -798,6 +761,17 @@ impl App {
         }
     }
 
+    /// A right-click, before the menu shows: on a photo outside the selection, select only
+    /// it; on a selected photo or the background, keep the selection.
+    fn grid_context(&mut self, index: i32) {
+        let Some(view) = self.view.as_mut() else { return };
+        let Ok(pos) = usize::try_from(index) else { return };
+        if pos < view.len() {
+            view.selection.context_click(pos);
+            self.refresh_grid();
+        }
+    }
+
     fn clear_selection(&mut self) {
         if let Some(view) = self.view.as_mut() {
             view.selection.clear();
@@ -844,38 +818,103 @@ impl App {
             store: ProjectStore::new(archive, self.guard.clone()),
             source_dir: view.loaded.folder.path.clone(),
             scans_root: scans.clone(),
+            seq: 0,
         };
-        if self.project_saver.send(job).is_ok() {
+        let job = self.pending.send(job);
+        if self.project_saver.send(job) {
             w.set_save_state("Saving…".into());
+        }
+        // A change is also a moment to try other events' failed saves again.
+        self.retry_saves();
+    }
+
+    /// Sends again every save that failed (on window activation, Refresh / F5, and at a
+    /// change), in case the folder is back.
+    fn retry_saves(&mut self) {
+        let jobs = self.pending.retry();
+        let open = self.view.as_ref().map(|v| v.loaded.folder.path.clone());
+        for job in jobs {
+            tracing::info!("trying again to save the project of {}", job.event.display());
+            let is_open = open.as_ref() == Some(&job.event);
+            if self.project_saver.send(job)
+                && is_open
+                && let Some(w) = self.window.upgrade()
+            {
+                w.set_save_state("Saving…".into());
+            }
         }
     }
 
-    fn project_saved(&mut self, event: PathBuf, result: Result<(PathBuf, String), String>) {
+    fn project_saved(&mut self, event: PathBuf, seq: u64, result: SaveResult) {
         let name = event.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let is_open = self.view.as_ref().is_some_and(|v| v.loaded.folder.path == event);
-        match result {
-            Ok((path, id)) => {
-                if is_open && let Some(view) = self.view.as_mut() {
-                    view.project.path = Some(path);
-                    view.project.id = Some(id);
-                }
-                if self.in_progress.insert(folder_key(&name)) {
-                    self.show_event_rows();
-                }
-                if is_open && let Some(w) = self.window.upgrade() {
-                    w.set_save_state("Saved".into());
-                }
+        if let Ok((path, id)) = &result {
+            if is_open && let Some(view) = self.view.as_mut() {
+                view.project.path = Some(path.clone());
+                view.project.id = Some(id.clone());
             }
-            Err(e) => {
-                tracing::warn!("could not save the project of {}: {e}", event.display());
-                if is_open && let Some(w) = self.window.upgrade() {
-                    w.set_save_state("Not saved".into());
-                }
-                self.add_notice(format!(
-                    "Changes to {name} could not be saved: {e} They are kept while RGScan stays open."
-                ));
+            if self.in_progress.insert(folder_key(&name)) {
+                self.show_event_rows();
             }
         }
+        let state = match self.pending.result(&event, seq, result) {
+            Outcome::Superseded => return,
+            Outcome::Saved { after_failure } => {
+                if after_failure {
+                    tracing::info!("the project of {} is saved now", event.display());
+                    self.remove_notices(&failed_notice_prefix(&name));
+                    self.add_notice(format!("Changes to {name} have now been saved."));
+                }
+                "Saved"
+            }
+            Outcome::Failed { reason } => {
+                tracing::warn!("could not save the project of {}: {reason}", event.display());
+                self.remove_notices(&failed_notice_prefix(&name));
+                self.add_notice(failed_notice(&name, &reason));
+                "Not saved"
+            }
+        };
+        let Some(w) = self.window.upgrade() else { return };
+        if is_open {
+            w.set_save_state(state.into());
+        }
+        // Asked to close, and the changes have been saved meanwhile: close as asked.
+        if w.get_close_question_open() {
+            let unsaved = self.pending.unsaved();
+            if unsaved.is_empty() {
+                tracing::info!("all changes saved while the close question was open: closing");
+                let _ = slint::quit_event_loop();
+            } else {
+                w.set_close_question(close_question(&unsaved).into());
+            }
+        }
+    }
+
+    fn remove_notices(&mut self, prefix: &str) {
+        self.notices.retain(|n| !n.starts_with(prefix));
+        self.show_notices();
+    }
+
+    /// The window's close button: asks first while changes are unsaved.
+    fn close_requested(&mut self) -> slint::CloseRequestResponse {
+        let unsaved = self.pending.unsaved();
+        if unsaved.is_empty() {
+            return slint::CloseRequestResponse::HideWindow;
+        }
+        tracing::info!("close requested with unsaved changes: {unsaved:?}");
+        if let Some(w) = self.window.upgrade() {
+            w.set_close_question(close_question(&unsaved).into());
+            w.set_close_question_open(true);
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    }
+
+    fn close_cancelled(&mut self) {
+        if let Some(w) = self.window.upgrade() {
+            w.set_close_question_open(false);
+        }
+        // Perhaps the folder is back by now.
+        self.retry_saves();
     }
 
     fn command(&mut self, name: &str) {
@@ -1295,6 +1334,33 @@ fn loose_scans_warning(loose_scans: usize) -> String {
     }
 }
 
+/// What the status bar counts in an open event.
+struct Counts {
+    /// Photos whose files are there (missing ones are counted only as missing).
+    photos: usize,
+    backs: usize,
+    enhanced: usize,
+    excluded: usize,
+    missing: usize,
+    ignored: usize,
+    warnings: usize,
+}
+
+fn summary_text(c: &Counts) -> String {
+    let mut parts = vec![
+        plural(c.photos, "photo", "photos"),
+        plural(c.backs, "back", "backs"),
+        format!("{} enhanced", c.enhanced),
+        format!("{} excluded", c.excluded),
+    ];
+    if c.missing > 0 {
+        parts.push(format!("{} missing", c.missing));
+    }
+    parts.push(format!("{} ignored", c.ignored));
+    parts.push(plural(c.warnings, "warning", "warnings"));
+    parts.join(" · ")
+}
+
 /// Up to five names, then how many more.
 fn some_names(names: &[String]) -> String {
     let shown: Vec<&str> = names.iter().take(5).map(String::as_str).collect();
@@ -1335,6 +1401,30 @@ mod tests {
         assert_eq!(
             loose_scans_warning(36),
             "36 scans are in the scans root, not in an event folder."
+        );
+    }
+
+    /// The maintainer's request (2026-12-01): missing photos are not in the photo count, only
+    /// in "N missing".
+    #[test]
+    fn missing_photos_are_counted_only_as_missing() {
+        let c = Counts {
+            photos: 10,
+            backs: 1,
+            enhanced: 0,
+            excluded: 2,
+            missing: 3,
+            ignored: 0,
+            warnings: 1,
+        };
+        assert_eq!(
+            summary_text(&c),
+            "10 photos · 1 back · 0 enhanced · 2 excluded · 3 missing · 0 ignored · 1 warning"
+        );
+        let none_missing = Counts { photos: 1, missing: 0, ..c };
+        assert_eq!(
+            summary_text(&none_missing),
+            "1 photo · 1 back · 0 enhanced · 2 excluded · 0 ignored · 1 warning"
         );
     }
 

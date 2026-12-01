@@ -24,14 +24,30 @@ pub const RGSCAN_DIR: &str = "_RGScan";
 
 #[derive(Debug, Error)]
 pub enum SaveError {
-    #[error(
-        "the scan folder {0} is not available, so the event's project was left as it is. Reconnect the drive (or put the folder back), then make a change to save again."
-    )]
+    #[error("the scans root {0} is not available, so the event's project was left as it is")]
+    ScansRootUnavailable(PathBuf),
+    #[error("the scan folder {0} is not available, so the event's project was left as it is")]
     SourceUnavailable(PathBuf),
     #[error("the project file was made by a newer version of RGScan, so it is not changed")]
     NewerVersion,
     #[error(transparent)]
     Own(#[from] OwnFileError),
+}
+
+impl SaveError {
+    /// Why the changes were not saved, to follow "because" in a sentence.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::ScansRootUnavailable(p) => {
+                format!("the scans root {} is not available", p.display())
+            }
+            Self::SourceUnavailable(p) => {
+                format!("its scan folder {} is not available", p.display())
+            }
+            Self::NewerVersion => "its project file was made by a newer version of RGScan".into(),
+            Self::Own(e) => format!("the project file could not be written ({e})"),
+        }
+    }
 }
 
 /// Everything RGScan needs to save one project.
@@ -118,10 +134,11 @@ impl ProjectStore {
     /// Saves a project, unless its scan folder or the scans root is unavailable, or the file
     /// on disk was made by a newer RGScan.
     pub fn save(&self, request: &SaveRequest) -> Result<(), SaveError> {
-        for dir in [&request.scans_root, &request.source_dir] {
-            if !dir.is_dir() {
-                return Err(SaveError::SourceUnavailable(dir.clone()));
-            }
+        if !request.scans_root.is_dir() {
+            return Err(SaveError::ScansRootUnavailable(request.scans_root.clone()));
+        }
+        if !request.source_dir.is_dir() {
+            return Err(SaveError::SourceUnavailable(request.source_dir.clone()));
         }
         if !request.project.can_update() {
             return Err(SaveError::NewerVersion);
@@ -239,7 +256,8 @@ mod tests {
         gone.source_dir = unplugged.join("2009-06 Queensland Holiday");
         gone.scans_root = unplugged.clone();
         let r = s.store.save(&gone);
-        assert!(matches!(r, Err(SaveError::SourceUnavailable(_))), "{r:?}");
+        assert!(matches!(r, Err(SaveError::ScansRootUnavailable(_))), "{r:?}");
+        assert!(r.unwrap_err().reason().starts_with("the scans root "));
         assert_eq!(fs::read(&path).unwrap(), before);
         // Not even a first save.
         let other = project("Other", &[]);

@@ -36,7 +36,7 @@ There are no features planned after 1.0. Anything new needs a spec change first.
 - Rotation by orientation flag (right, left, 180°, reset; selected or all), shown in thumbnails and preview. PNG warning.
 - Project file created and auto-saved. Order, exclusions and rotations persist when the event is reopened. Undo/redo.
 - Thumbnails on worker threads with a 1 GB cache; the project file is created at the first change; the back is rotated on its own in the large preview (the maintainer's decisions, 2026-12-01).
-- Missing files never drop items: they keep their place and choices and come back when the files reappear. Nothing is saved while the scan folder or scans root is unavailable.
+- Missing files never drop items: they keep their place and choices and come back when the files reappear. Nothing is saved while the scan folder or scans root is unavailable; the changes are saved automatically once it is back, and closing asks first while any are unsaved.
 
 **Done when:** an event of 1,000 photos stays responsive, and all choices survive closing and reopening the app.
 
@@ -71,6 +71,7 @@ FastFoto batches will not always match events, especially for an unsorted collec
 - An event can draw from several source folders. The validator stops a source file being used in two events.
 - Events list shows virtual events (split and merged) alongside folders.
 - Loose scans (directly in the scans root, shown as a warning since Phase 1) could be split into events.
+- Renamed event folders: when a folder with no project is opened, look for an unattached project (one whose source folder no longer exists) with a matching fingerprint, and offer to reconnect it.
 
 **Done when:** split and merged events export correctly, and no source file can be archived twice.
 

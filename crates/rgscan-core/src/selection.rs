@@ -80,6 +80,17 @@ impl Selection {
         }
     }
 
+    /// A right-click on `pos`, before its menu is shown (as in Explorer): a photo outside the
+    /// selection becomes the only one selected; one inside it keeps the selection and becomes
+    /// the current photo, so the menu acts on everything selected.
+    pub fn context_click(&mut self, pos: usize) {
+        if self.selected.contains(&pos) {
+            self.current = Some(pos);
+        } else {
+            self.select_only(pos);
+        }
+    }
+
     pub fn select_all(&mut self, len: usize) {
         self.selected = (0..len).collect();
         if self.current.is_none_or(|c| c >= len) {
@@ -159,6 +170,26 @@ mod tests {
         assert_eq!(s.current(), Some(1));
         s.click(6, true, true);
         assert_eq!(sel(&s), [0, 1, 2, 3, 4, 5, 6], "Ctrl+Shift adds the range from the anchor");
+    }
+
+    /// The maintainer's rule (2026-12-01): a right-click on an unselected photo selects only
+    /// it; on a selected one it keeps the selection.
+    #[test]
+    fn right_click_selects_like_explorer() {
+        let mut s = Selection::default();
+        s.context_click(3);
+        assert_eq!(sel(&s), [3], "nothing selected: the photo under the pointer");
+        s.click(5, false, true);
+        assert_eq!(sel(&s), [3, 4, 5]);
+        s.context_click(4);
+        assert_eq!(sel(&s), [3, 4, 5], "inside the selection: kept");
+        assert_eq!(s.current(), Some(4));
+        s.context_click(8);
+        assert_eq!(sel(&s), [8], "outside the selection: only that photo");
+        assert_eq!(s.current(), Some(8));
+        // A Shift+click afterwards runs from the right-clicked photo.
+        s.click(6, false, true);
+        assert_eq!(sel(&s), [6, 7, 8]);
     }
 
     #[test]

@@ -38,6 +38,13 @@ Review and ordering.
   listed in a notice and shown as missing, and come back when the files reappear. New files
   are added at the end. Nothing is saved while the scan folder or the scans root is
   unavailable (the maintainer's decisions, 2026-12-01).
+- Changes that could not be saved because the folder or root was unavailable are saved
+  automatically once it is reachable again: RGScan tries again when its window is activated,
+  on Refresh (F5), at the next change, and when the event is reopened. Reopening the event
+  before then shows the unsaved changes, not the older file. Closing RGScan with unsaved
+  changes asks first: "Changes to <event> haven't been saved because <reason>. Close
+  anyway?" Saves already under way are finished before RGScan exits (the maintainer's
+  request, 2026-12-01).
 - A project file that cannot be read, or that was made by a newer RGScan, is left as it is.
 - `rgscan-samples --large` adds a 1,000-photo event.
 - With `RGSCAN_CONFIG_DIR` set, the thumbnail cache is in `<dir>\cache` too.
@@ -47,11 +54,25 @@ Review and ordering.
 - Phase 1's photo table and ignored-files table are replaced by the grid and the right-hand
   panel (the maintainer's decision, 2026-12-01). Phase 3's preview table brings back a table
   view.
+- A right-click on a photo that is not selected now selects only that photo before showing
+  the menu; on a selected photo, the selection is kept, as in Explorer (the maintainer's
+  request, 2026-12-01).
+- The status bar's photo count no longer includes missing photos; they are counted only as
+  "N missing" (the maintainer's request, 2026-12-01).
+- Fixed: opening an event while the grid kept the same size as for the previous one showed
+  only one column of two or three photos, until the window was resized or scrolled. A newly
+  opened event now starts from the grid's current size.
+- The Slint deprecation warnings are fixed (the grid's `viewport-*` properties are now
+  `content-*`), so the build has no warnings. No behaviour change.
 
 ### Docs
 
-- SPECIFICATION §12.2 (keys), §12.3 (worker threads instead of rayon, the cache) and §13
-  (project file rules); ROADMAP Phase 2.
+- SPECIFICATION §12.2 (keys, right-click), §12.3 (worker threads instead of rayon, the cache)
+  and §13 (project file rules, saving once the folder is back); ROADMAP Phase 2.
+- ROADMAP Phase 5: when a folder with no project is opened, look for an unattached project
+  with a matching fingerprint and offer to reconnect it (covers renamed event folders).
+- CLAUDE.md: when testing the GUI, screenshots and input must target only RGScan's own
+  window, never the full screen or the desktop.
 
 ## [0.2.0] - 2026-12-01 (Phase 1)
 
