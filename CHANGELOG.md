@@ -3,7 +3,7 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
-## [0.2.0] - Unreleased (Phase 1, awaiting approval)
+## [0.2.0] - 2026-12-01 (Phase 1)
 
 Library and event loading.
 
@@ -29,6 +29,14 @@ Library and event loading.
   settings files from 0.1.0 keep it on).
 - ExifTool commands have a time limit of 30 seconds plus 200 ms per file. If ExifTool hangs,
   it is stopped, the command fails with a message, and ExifTool is restarted.
+- Scans left directly in the scans root (JPEG, TIFF and PNG files outside any event folder)
+  are counted, and a warning at the top of the events list says how many there are, such as
+  "36 scans are in the scans root, not in an event folder." They are only counted, never
+  opened (the maintainer's request, 2026-12-01).
+- For development and testing only: the environment variable `RGSCAN_CONFIG_DIR` moves the
+  settings and the application log to `<dir>/config` and `<dir>/logs`, and the window title
+  then shows "test settings". Without it, nothing changes (the maintainer's request,
+  2026-12-01).
 - `rgscan-samples`, a development tool that makes a sample scans folder imitating FastFoto's
   output (`cargo run -p rgscan-samples -- "<new folder>"`). What it copies from FastFoto is a
   guess, to be checked against real scans.
@@ -40,6 +48,10 @@ Library and event loading.
 - SPECIFICATION §7.3 lists the tags an existing date is read from; §10.4 says processing logs
   use local time with the UTC offset; §11 describes the ExifTool time limit. ROADMAP Phase 1
   and Phase 4 updated to match (the maintainer's decisions, 2026-12-01).
+- CLAUDE.md: a new rule never to read, change or test against the maintainer's real settings
+  or photo archive folders; use a sample scans root and `RGSCAN_CONFIG_DIR` instead.
+- SPECIFICATION §4 and §13, and ROADMAP Phase 1 and Phase 5 (loose scans could later be split
+  into events), updated to match.
 
 ## [0.1.0] - 2026-12-01 (Phase 0)
 

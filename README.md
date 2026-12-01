@@ -31,6 +31,15 @@ To try RGScan without real scans, make a sample scans folder that imitates FastF
 cargo run -p rgscan-samples -- "C:/RGScan samples/01 Scans"
 ```
 
+To keep a test run away from your real settings, set `RGSCAN_CONFIG_DIR` to a scratch folder
+first (shown here in PowerShell). RGScan then keeps its settings and log there, and says so in
+the window title:
+
+```
+$env:RGSCAN_CONFIG_DIR = "C:/RGScan samples/config"
+.\target\release\rgscan.exe
+```
+
 ## Licence
 
 RGScan is free software under the GNU General Public License, version 3 or later

@@ -16,7 +16,7 @@ use std::thread;
 use rgscan_core::model::PhotoItem;
 use rgscan_core::settings::Settings;
 use rgscan_files::roots::{Roots, validate_roots};
-use rgscan_files::scan::{EventFolder, list_events};
+use rgscan_files::scan::{EventFolder, RootListing, list_scans_root};
 use rgscan_files::settings_store::SettingsStore;
 use rgscan_files::{AppDirs, ScansGuard};
 use slint::{ComponentHandle, ModelRc, SharedString, StandardListViewItem, VecModel};
@@ -127,6 +127,9 @@ impl App {
         });
 
         window.set_renderer_name(renderer_name.into());
+        if let Some(dir) = &dirs.overridden_by {
+            window.set_test_config_dir(dir.display().to_string().into());
+        }
         let first_run = settings.needs_first_run();
         let app = App {
             window: weak,
@@ -268,14 +271,14 @@ impl App {
         self.listing += 1;
         let generation = self.listing;
         let Some(root) = self.settings.scans_root.clone() else {
-            self.show_events(Vec::new(), "Choose the scans root in Settings.".into());
+            self.show_events(RootListing::default(), "Choose the scans root in Settings.".into());
             return;
         };
         if self.events.is_empty() {
             w.set_events_message("Looking for scan folders…".into());
         }
         thread::spawn(move || {
-            let result = list_events(&root).map_err(|e| {
+            let result = list_scans_root(&root).map_err(|e| {
                 tracing::warn!("listing {}: {e}", root.display());
                 format!("The scans root could not be read: {e}. If it is on an external drive, check that the drive is connected, then press Refresh.")
             });
@@ -284,23 +287,30 @@ impl App {
                     return;
                 }
                 match result {
-                    Ok(events) => {
-                        tracing::info!("{} scan folders in {}", events.len(), root.display());
-                        let message = if events.is_empty() {
+                    Ok(listing) => {
+                        tracing::info!(
+                            "{} scan folders and {} loose scans in {}",
+                            listing.events.len(),
+                            listing.loose_scans,
+                            root.display()
+                        );
+                        let message = if listing.events.is_empty() {
                             "There are no folders in the scans root yet.".to_string()
                         } else {
                             String::new()
                         };
-                        app.show_events(events, message);
+                        app.show_events(listing, message);
                     }
-                    Err(message) => app.show_events(Vec::new(), message),
+                    Err(message) => app.show_events(RootListing::default(), message),
                 }
             });
         });
     }
 
-    fn show_events(&mut self, events: Vec<EventFolder>, message: String) {
+    fn show_events(&mut self, listing: RootListing, message: String) {
         let Some(w) = self.window.upgrade() else { return };
+        let RootListing { events, loose_scans } = listing;
+        w.set_loose_scans(loose_scans_warning(loose_scans).into());
         let model: Vec<EventRow> =
             events.iter().map(|e| EventRow { name: e.name.as_str().into(), status: 0 }).collect();
         w.set_events(ModelRc::new(VecModel::from(model)));
@@ -609,5 +619,30 @@ impl App {
             Field::ExifTool => w.set_dialog_exiftool(text),
         }
         self.validate();
+    }
+}
+
+/// The warning shown at the top of the events list when scans are loose in the scans root, so
+/// they are never silently missed. Empty when there are none.
+fn loose_scans_warning(loose_scans: usize) -> String {
+    match loose_scans {
+        0 => String::new(),
+        1 => "1 scan is in the scans root, not in an event folder.".into(),
+        n => format!("{n} scans are in the scans root, not in an event folder."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loose_scans_warning_reads_well() {
+        assert_eq!(loose_scans_warning(0), "");
+        assert_eq!(loose_scans_warning(1), "1 scan is in the scans root, not in an event folder.");
+        assert_eq!(
+            loose_scans_warning(36),
+            "36 scans are in the scans root, not in an event folder."
+        );
     }
 }

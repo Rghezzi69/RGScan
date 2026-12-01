@@ -19,7 +19,7 @@ There are no features planned after 1.0. Anything new needs a spec change first.
 
 ## Phase 1 — Library and event loading → v0.2.0
 
-- Events list built from the subfolders of the scans root, with status icons (all *new* for now).
+- Events list built from the subfolders of the scans root, with status icons (all *new* for now). Scans left directly in the scans root are counted and shown as a warning at the top of the list, never silently missed.
 - Open an event: scan files, ignore unsupported files (listed), group into photo items (`_a`/`_b`), natural sort.
 - Read existing metadata for the whole folder in one ExifTool call.
 - ExifTool commands have a time limit (30 s plus 200 ms per file). If ExifTool hangs, the command fails with a clear message and the `-stay_open` process is restarted.
@@ -68,6 +68,7 @@ FastFoto batches will not always match events, especially for an unsorted collec
 - **Merge:** add another scan folder's items to the current event.
 - An event can draw from several source folders. The validator stops a source file being used in two events.
 - Events list shows virtual events (split and merged) alongside folders.
+- Loose scans (directly in the scans root, shown as a warning since Phase 1) could be split into events.
 
 **Done when:** split and merged events export correctly, and no source file can be archived twice.
 

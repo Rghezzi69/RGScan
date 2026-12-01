@@ -29,7 +29,8 @@ use slint::ComponentHandle;
 slint::include_modules!();
 
 fn main() -> ExitCode {
-    let dirs = AppDirs::from_os().unwrap_or_else(|| AppDirs::under(env::temp_dir().join("RGScan")));
+    let dirs =
+        AppDirs::for_this_run().unwrap_or_else(|| AppDirs::under(env::temp_dir().join("RGScan")));
     let guard = ScansGuard::default();
     let areas = OwnAreas::new(guard.clone()).with_area(&dirs.config).with_area(&dirs.logs);
 
@@ -51,6 +52,9 @@ fn main() -> ExitCode {
         env::consts::OS,
         env::consts::ARCH
     );
+    if let Some(dir) = &dirs.overridden_by {
+        tracing::info!("{} is set: using {}", rgscan_files::dirs::CONFIG_DIR_VAR, dir.display());
+    }
     tracing::info!("settings folder: {}", dirs.config.display());
     tracing::info!("log folder: {}", dirs.logs.display());
 

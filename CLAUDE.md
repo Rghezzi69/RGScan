@@ -9,6 +9,7 @@ RGScan prepares scanned photographs for archiving: order, date, name and write m
 - All tests must pass before a phase is presented. Don't skip or weaken a test without explaining why.
 - No unrelated changes to layout, filename rules, metadata fields, defaults or folder structure.
 - Source scans are read-only: no code path may write, rename, move or delete a file under the scans root. There must be a test for this.
+- Never read, change or test against the maintainer's real `settings.json` or their real photo archive folders. Always use a sample scans root (`rgscan-samples`) and an isolated config folder: set `RGSCAN_CONFIG_DIR` to a scratch folder before running RGScan.
 - Never use `std::fs::rename` onto a destination that may exist. Use the no-replace rename in `rgscan-files`.
   - Exception (approved 2026-11-30): `rgscan_files::own_file::replace_own_file` may atomically replace RGScan's own config, project and log files (write a temporary file, then rename over the old one). It refuses any path outside RGScan's registered own folders and anything under the scans root, and is never used for archive output. It is the only permitted `fs::rename`; CI checks this.
 - Only `rgscan-metadata` talks to ExifTool, always with argument lists (never shell strings).

@@ -105,7 +105,7 @@ mod tests {
 
     use rgscan_core::folder_name::Precision;
     use rgscan_core::model::IgnoreReason;
-    use rgscan_files::scan::list_events;
+    use rgscan_files::scan::{list_events, list_scans_root};
     use rgscan_metadata::{ExifTool, bundled_dirs, locate, read_metadata};
     use rgscan_samples::{Size, make_library};
     use sha2::{Digest, Sha256};
@@ -140,19 +140,26 @@ mod tests {
         move |paths| read_metadata(tool, &paths).map_err(|e| e.to_string())
     }
 
-    /// The scans are read-only (CLAUDE.md): loading every event of the sample library, with
-    /// grouping on and off and the real ExifTool, changes nothing under the scans root, and
+    /// The scans are read-only (CLAUDE.md): listing the scans root (with loose scans in it) and
+    /// loading every event of the sample library, with grouping on and off and the real
+    /// ExifTool, changes nothing under the scans root, and
     /// adds nothing (not even ExifTool's `_original` backups).
     #[test]
     fn loading_events_changes_nothing_under_the_scans_root() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("01 Scans");
         make_library(&root, Size::Tiny).unwrap();
+        // Two scans left loose in the scans root, which are only counted.
+        let sample = root.join("2010-08-21 Emma 5th Birthday").join("FastFoto_0001.jpg");
+        std::fs::copy(&sample, root.join("FastFoto_0101.jpg")).unwrap();
+        std::fs::copy(&sample, root.join("FastFoto_0101_b.jpg")).unwrap();
         let before = snapshot(&root);
         assert!(before.len() > 80, "{}", before.len());
 
         let mut tool = ExifTool::start(&locate(None, &bundled_dirs()).unwrap()).unwrap();
-        let events = list_events(&root).unwrap();
+        let listing = list_scans_root(&root).unwrap();
+        assert_eq!(listing.loose_scans, 2);
+        let events = listing.events;
         assert_eq!(events.len(), 10);
         for grouping in [true, false] {
             for event in &events {

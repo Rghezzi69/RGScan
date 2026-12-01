@@ -72,6 +72,7 @@ Photo Archive\
 
 - The two roots can be anywhere, including different drives. They are chosen on first run and changed in Settings.
 - The archive root must not be inside the scans root, or the reverse. RGScan refuses this configuration.
+- Only the subfolders of the scans root are events. Scans directly in the scans root belong to no event: the events list shows a warning with how many there are, so they are never silently missed. They are never opened.
 - Project files and logs live under the archive root, so they travel with the archive.
 - There are no Working Files or Viewing Copies folders. The archive files are already JPEGs that any viewer can open.
 - RGScan never deletes scans after export. Whether to keep `01 Scans` once an event is archived is the user's decision, made outside the app.
@@ -335,6 +336,7 @@ Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI cra
 ## 13. Persistence
 
 - **App settings:** OS config folder (`%APPDATA%\RGScan\settings.json` on Windows). Holds the roots, ExifTool path, defaults, template, front-version policy, creator/copyright and window layout.
+- **For development and testing only:** if the environment variable `RGSCAN_CONFIG_DIR` is set, settings go in `<dir>/config` and the application log in `<dir>/logs` instead, and the window title says so. Tests and manual test runs use it so they never touch the real settings.
 - **Project files:** `_RGScan\projects\<id>.rgscan.json`. Holds the source folder(s), a fingerprint of the folder (names and sizes, so a moved drive is recognised), order, exclusions, rotations, anchors, event fields, existing-date decisions, export state and schema version.
 - Saves happen automatically after each change, atomically (write to a temporary file, then rename).
 

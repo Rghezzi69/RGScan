@@ -43,6 +43,22 @@ component StatusDot inherits Rectangle {
     background: transparent;
 }
 
+// A warning sign (a triangle with "!"), drawn for the same reason.
+component WarningSign inherits Rectangle {
+    width: 16px;
+    height: 14px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 16;
+        viewbox-height: 14;
+        commands: "M 8 0 L 16 14 L 0 14 Z";
+        fill: Colours.warning;
+    }
+    Rectangle { x: 7px; y: 4px; width: 2px; height: 5px; background: white; }
+    Rectangle { x: 7px; y: 10.5px; width: 2px; height: 2px; background: white; }
+}
+
 // A root shown in the header. Clicking it opens Settings.
 component RootChip inherits Rectangle {
     in property <string> label;
@@ -244,6 +260,8 @@ component EventsPane inherits Rectangle {
     in property <[EventRow]> events;
     in property <int> selected;
     in property <string> message;
+    // Scans loose in the scans root, outside any event folder; empty if there are none.
+    in property <string> loose-scans;
     callback open-event(int);
     callback refresh();
     background: Palette.background;
@@ -261,6 +279,24 @@ component EventsPane inherits Rectangle {
             Button {
                 text: "Refresh";
                 clicked => { root.refresh(); }
+            }
+        }
+        if root.loose-scans != "": HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 8px;
+            spacing: 8px;
+            accessible-role: text;
+            accessible-label: "Warning: " + root.loose-scans;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 1px;
+                WarningSign { }
+            }
+            Text {
+                text: root.loose-scans;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+                color: Colours.warning;
             }
         }
         if root.message != "": Note {
@@ -311,7 +347,9 @@ component EventsPane inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
-    title: "RGScan";
+    // Set when RGSCAN_CONFIG_DIR moves the settings and logs (development and testing only).
+    in property <string> test-config-dir;
+    title: root.test-config-dir == "" ? "RGScan" : "RGScan (test settings: " + root.test-config-dir + ")";
     // Fits a 1280 × 800 screen at 200% scaling with the taskbar.
     preferred-width: 1180px;
     preferred-height: 680px;
@@ -332,6 +370,7 @@ export component MainWindow inherits Window {
     in property <[EventRow]> events;
     in property <int> selected-event: -1;
     in property <string> events-message;
+    in property <string> loose-scans;
 
     // The opened event. Rows: #, file (the front, or the enhanced copy or back if there is no
     // front), enhanced and back present (✓), warnings, existing date, its tag, orientation.
@@ -452,6 +491,7 @@ export component MainWindow inherits Window {
                     events: root.events;
                     selected: root.selected-event;
                     message: root.events-message;
+                    loose-scans: root.loose-scans;
                     open-event(i) => { root.open-event(i); }
                     refresh => { root.refresh-events(); }
                 }
