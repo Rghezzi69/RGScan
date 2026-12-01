@@ -103,9 +103,17 @@ mod tests {
     use std::path::Path;
     use std::time::SystemTime;
 
+    use rgscan_core::arrangement::{Arrangement, Side};
     use rgscan_core::folder_name::Precision;
     use rgscan_core::model::IgnoreReason;
+    use rgscan_core::project::{PROJECT_SCHEMA_VERSION, ProjectFile, Rotation, Source, reconcile};
+    use rgscan_files::project_store::{ProjectStore, SaveRequest};
     use rgscan_files::scan::{list_events, list_scans_root};
+    use rgscan_files::thumb_cache::ThumbCache;
+    use rgscan_files::{OwnAreas, ScansGuard};
+    use std::collections::BTreeSet;
+
+    use crate::thumbnails::{PreviewJob, make_preview, make_thumbnail};
     use rgscan_metadata::{ExifTool, bundled_dirs, locate, read_metadata};
     use rgscan_samples::{Size, make_library};
     use sha2::{Digest, Sha256};
@@ -140,10 +148,11 @@ mod tests {
         move |paths| read_metadata(tool, &paths).map_err(|e| e.to_string())
     }
 
-    /// The scans are read-only (CLAUDE.md): listing the scans root (with loose scans in it) and
-    /// loading every event of the sample library, with grouping on and off and the real
-    /// ExifTool, changes nothing under the scans root, and
-    /// adds nothing (not even ExifTool's `_original` backups).
+    /// The scans are read-only (CLAUDE.md): listing the scans root (with loose scans in it),
+    /// loading every event of the sample library with grouping on and off and the real
+    /// ExifTool, making every thumbnail and preview, and editing and saving every event's
+    /// project, changes nothing under the scans root and adds nothing there (not even
+    /// ExifTool's `_original` backups or a cache file).
     #[test]
     fn loading_events_changes_nothing_under_the_scans_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -161,13 +170,83 @@ mod tests {
         assert_eq!(listing.loose_scans, 2);
         let events = listing.events;
         assert_eq!(events.len(), 10);
+        // Phase 2: thumbnails (cached), previews of every file, edits and project saves.
+        let guard = ScansGuard::new(Some(root.clone()));
+        let cache_dir = dir.path().join("cache");
+        let cache = ThumbCache::new(
+            cache_dir.join("thumbs"),
+            OwnAreas::new(guard.clone()).with_area(&cache_dir),
+        );
+        let archive = dir.path().join("02 Archive");
+        fs::create_dir(&archive).unwrap();
+        let store = ProjectStore::new(&archive, guard.clone());
+        let mut saved = 0;
         for grouping in [true, false] {
             for event in &events {
                 let loaded = load_event(event, grouping, reader(&mut tool)).unwrap();
                 assert_eq!(loaded.metadata_problem, None, "{}", event.name);
+                for item in &loaded.items {
+                    for (_, file) in item.files() {
+                        let path = event.path.join(&file.name);
+                        let orientation =
+                            loaded.metadata_of(&file.name).and_then(|m| m.orientation);
+                        make_thumbnail(Some(&cache), &path, orientation, |_| {}).unwrap();
+                        let job = PreviewJob {
+                            key: file.name.clone(),
+                            role: 0,
+                            path,
+                            orientation,
+                            rotation: Rotation::from_quarter_turns(1),
+                            max_width: 64,
+                            max_height: 64,
+                        };
+                        make_preview(&job).unwrap();
+                    }
+                }
+                let (current, present) = crate::event_view::current_items(&loaded);
+                let existing = store.index().unwrap();
+                let found = existing.find(&event.name).cloned();
+                let reconciled = reconcile(
+                    found.as_ref().map_or(&[][..], |(_, p)| &p.items),
+                    &current,
+                    &present,
+                );
+                let mut arrangement = Arrangement::new(reconciled.entries);
+                let all: BTreeSet<usize> = (0..arrangement.len()).collect();
+                arrangement.rotate(&all, Side::Front, 1);
+                arrangement.toggle_excluded(&all);
+                arrangement.move_to(&BTreeSet::from([0]), arrangement.len());
+                let id = format!("{}-{saved:08x}", event.name.replace('\'', "_"));
+                let project = ProjectFile {
+                    schema_version: PROJECT_SCHEMA_VERSION,
+                    id: id.clone(),
+                    source: Source { folder: event.name.clone() },
+                    fingerprint: Vec::new(),
+                    items: arrangement.records(),
+                };
+                let (path, create) = match found {
+                    Some((path, _)) => (path, false),
+                    None => (store.path_for(&id), true),
+                };
+                store
+                    .save(&SaveRequest {
+                        project,
+                        path,
+                        create,
+                        source_dir: event.path.clone(),
+                        scans_root: root.clone(),
+                    })
+                    .unwrap();
+                saved += 1;
             }
         }
         tool.close();
+        assert_eq!(saved, 20);
+        assert!(fs::read_dir(cache.dir()).unwrap().count() > 80);
+        // A cache or project folder inside the scans root is refused.
+        let inside =
+            ThumbCache::new(root.join("thumbs"), OwnAreas::new(guard.clone()).with_area(&root));
+        assert!(inside.put("k", b"x").is_err());
         assert_eq!(snapshot(&root), before);
     }
 

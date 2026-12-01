@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // RGScan's main window (SPECIFICATION §12.1). Phase 0: the layout, the two roots in the header,
 // the ExifTool status in the status bar, and the first-run / Settings dialog. Phase 1: the
-// events list, an opened event's photo items and ignored files, and the suggested name and
-// date.
+// events list and the suggested name and date. Phase 2: the thumbnail grid (ordering,
+// exclusion, rotation), the large preview, and the selected photo's details.
 
-import { Button, CheckBox, LineEdit, ListView, Palette, StandardTableView } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 
 global Colours {
     out property <color> error: #c42b1c;
@@ -12,10 +12,47 @@ global Colours {
     out property <color> ok: #0f7b0f;
 }
 
-// One scan folder in the events list. status: 0 new (later phases add the others).
+// One scan folder in the events list. status: 0 new, 1 in progress (it has a project file).
 export struct EventRow {
     name: string,
     status: int,
+}
+
+// One visible tile of the photo grid. `index` is the item's position in the event; only the
+// tiles on screen (and a row or two around) are in the model.
+export struct Tile {
+    index: int,
+    thumb: image,
+    has-thumb: bool,
+    // The small thumbnail embedded in the file, shown until the sharp one is made.
+    blurry: bool,
+    // The sequence number ("0003"); empty when excluded.
+    label: string,
+    excluded: bool,
+    missing: bool,
+    failed: bool,
+    selected: bool,
+    current: bool,
+    back: bool,
+    rotation: string,
+    warning: bool,
+}
+
+// A labelled line in the details panel or the ignored-files list.
+export struct DetailRow {
+    label: string,
+    value: string,
+    warning: bool,
+}
+
+// Grid tile pitch and size, shared with Rust (keep in step with the constants in
+// event_view.rs).
+export global GridMetrics {
+    out property <length> padding: 8px;
+    out property <length> pitch-x: 144px;
+    out property <length> pitch-y: 172px;
+    out property <length> tile-width: 136px;
+    out property <length> tile-height: 164px;
 }
 
 // A section heading in a pane.
@@ -32,7 +69,7 @@ component Note inherits Text {
 }
 
 // An event's status, drawn rather than taken from a font (the default font lacks most
-// symbols). New: an empty circle.
+// symbols). New: an empty circle. In progress: half filled.
 component StatusDot inherits Rectangle {
     in property <int> status;
     width: 10px;
@@ -41,6 +78,13 @@ component StatusDot inherits Rectangle {
     border-width: 1.5px;
     border-color: Palette.foreground.with-alpha(0.6);
     background: transparent;
+    clip: true;
+    if root.status == 1: Rectangle {
+        x: 0;
+        width: parent.width / 2;
+        height: parent.height;
+        background: Palette.foreground.with-alpha(0.6);
+    }
 }
 
 // A warning sign (a triangle with "!"), drawn for the same reason.
@@ -57,6 +101,22 @@ component WarningSign inherits Rectangle {
     }
     Rectangle { x: 7px; y: 4px; width: 2px; height: 5px; background: white; }
     Rectangle { x: 7px; y: 10.5px; width: 2px; height: 2px; background: white; }
+}
+
+// A small label on a tile: "b" for a back, the rotation.
+component Badge inherits Rectangle {
+    in property <string> text;
+    height: 16px;
+    width: label.preferred-width + 8px;
+    border-radius: 3px;
+    background: Palette.foreground.with-alpha(0.14);
+    label := Text {
+        text: root.text;
+        font-size: 0.75rem;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: Palette.foreground;
+    }
 }
 
 // A root shown in the header. Clicking it opens Settings.
@@ -255,6 +315,7 @@ component SettingsOverlay inherits Rectangle {
     }
 }
 
+
 // The scan folders, with their status. Click one to open it.
 component EventsPane inherits Rectangle {
     in property <[EventRow]> events;
@@ -311,7 +372,7 @@ component EventsPane inherits Rectangle {
                 background: i == root.selected ? Palette.selection-background
                     : row-touch.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
                 accessible-role: list-item;
-                accessible-label: event.name;
+                accessible-label: event.name + (event.status == 1 ? ", in progress" : ", new");
                 accessible-item-selected: i == root.selected;
                 accessible-action-default => { root.open-event(i); }
                 HorizontalLayout {
@@ -336,12 +397,326 @@ component EventsPane inherits Rectangle {
             }
         }
         HorizontalLayout {
+            alignment: start;
             spacing: 6px;
             VerticalLayout {
                 alignment: center;
                 StatusDot { status: 0; }
             }
             Note { text: "new"; }
+            Rectangle { width: 8px; }
+            VerticalLayout {
+                alignment: center;
+                StatusDot { status: 1; }
+            }
+            Note { text: "in progress"; }
+        }
+    }
+}
+
+// The photo grid. Only the tiles near the view are in `tiles`; Rust is told where the view is
+// (`viewport`) and supplies them. Click, Ctrl+click and Shift+click select; dragging a
+// selected tile moves the selection, with a line showing where it will go.
+component PhotoGrid inherits Rectangle {
+    in property <[Tile]> tiles;
+    in property <int> count;
+    in property <int> columns: 1;
+    callback viewport(offset: length, width: length, height: length);
+    callback pressed(index: int, control: bool, shift: bool);
+    callback clicked(index: int, control: bool, shift: bool);
+    callback activated(index: int);
+    callback dropped(slot: int);
+    callback background-pressed();
+
+    property <int> press-index: -1;
+    property <length> press-x;
+    property <length> press-y;
+    property <bool> dragging;
+    property <int> slot: -1;
+
+    public function scroll-to(offset: length) {
+        flick.viewport-y = -max(0px, min(offset, flick.viewport-height - flick.height));
+    }
+
+    pure function hit(x: length, y: length) -> int {
+        let col = floor((x - GridMetrics.padding) / GridMetrics.pitch-x);
+        let row = floor((y - GridMetrics.padding) / GridMetrics.pitch-y);
+        if (col < 0 || col >= root.columns || row < 0) {
+            return -1;
+        }
+        if (x - GridMetrics.padding - col * GridMetrics.pitch-x > GridMetrics.tile-width
+                || y - GridMetrics.padding - row * GridMetrics.pitch-y > GridMetrics.tile-height) {
+            return -1;
+        }
+        let index = row * root.columns + col;
+        return index < root.count ? index : -1;
+    }
+
+    // The gap a drop at (x, y) goes into: 0 is before the first tile, `count` after the last.
+    pure function slot-at(x: length, y: length) -> int {
+        let col = clamp(round((x - GridMetrics.padding) / GridMetrics.pitch-x), 0, root.columns);
+        let row = max(0, floor((y - GridMetrics.padding) / GridMetrics.pitch-y));
+        return min(root.count, row * root.columns + col);
+    }
+
+    // Where the insertion line for a slot is drawn: at the left edge of the tile it goes
+    // before, or after the last tile of a row.
+    pure function line-x(slot: int) -> length {
+        let row = slot >= root.count && slot > 0 ? floor((slot - 1) / root.columns) : floor(slot / root.columns);
+        let col = slot - row * root.columns;
+        return GridMetrics.padding + col * GridMetrics.pitch-x - (GridMetrics.pitch-x - GridMetrics.tile-width) / 2 - 1px;
+    }
+
+    pure function line-y(slot: int) -> length {
+        let row = slot >= root.count && slot > 0 ? floor((slot - 1) / root.columns) : floor(slot / root.columns);
+        return GridMetrics.padding + row * GridMetrics.pitch-y;
+    }
+
+    background: Palette.background;
+
+    flick := Flickable {
+        interactive: false;
+        viewport-width: self.width;
+        viewport-height: max(self.height,
+            ceil(root.count / max(1, root.columns)) * GridMetrics.pitch-y + 2 * GridMetrics.padding);
+        changed viewport-y => { root.viewport(-self.viewport-y, self.width, self.height); }
+        changed width => { root.viewport(-self.viewport-y, self.width, self.height); }
+        changed height => { root.viewport(-self.viewport-y, self.width, self.height); }
+        init => { root.viewport(-self.viewport-y, self.width, self.height); }
+
+        for tile in root.tiles: Rectangle {
+            x: GridMetrics.padding + mod(tile.index, max(1, root.columns)) * GridMetrics.pitch-x;
+            y: GridMetrics.padding + floor(tile.index / max(1, root.columns)) * GridMetrics.pitch-y;
+            width: GridMetrics.tile-width;
+            height: GridMetrics.tile-height;
+            border-radius: 6px;
+            background: tile.selected ? Palette.selection-background.with-alpha(0.45)
+                : Palette.foreground.with-alpha(0.05);
+            accessible-role: list-item;
+            accessible-label: (tile.label == "" ? "Excluded photo" : "Photo " + tile.label)
+                + (tile.missing ? ", file missing" : "") + (tile.back ? ", has a back" : "")
+                + (tile.rotation != "" ? ", rotated " + tile.rotation : "");
+            accessible-item-selected: tile.selected;
+
+            // The picture area: a square at the top.
+            Rectangle {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.width - 8px;
+                if tile.has-thumb: Image {
+                    width: 100%;
+                    height: 100%;
+                    source: tile.thumb;
+                    image-fit: contain;
+                    opacity: tile.excluded ? 0.35 : 1.0;
+                }
+                if tile.missing || tile.failed: Text {
+                    width: 100%;
+                    height: 100%;
+                    text: tile.missing ? "File missing" : "Cannot be shown";
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    color: Colours.warning;
+                }
+                if !tile.has-thumb && !tile.missing && !tile.failed: Rectangle {
+                    width: 60%;
+                    height: 40%;
+                    border-radius: 4px;
+                    background: Palette.foreground.with-alpha(0.06);
+                }
+                if tile.excluded: Rectangle {
+                    width: excluded-label.preferred-width + 16px;
+                    height: 22px;
+                    border-radius: 4px;
+                    background: Palette.background.with-alpha(0.85);
+                    excluded-label := Text {
+                        text: "Excluded";
+                        font-weight: 600;
+                        color: Palette.foreground;
+                    }
+                }
+            }
+            HorizontalLayout {
+                y: parent.width - 2px;
+                height: parent.height - self.y;
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 4px;
+                Text {
+                    text: tile.label == "" ? "–" : tile.label;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    color: tile.excluded ? Palette.foreground.with-alpha(0.5) : Palette.foreground;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if tile.rotation != "": VerticalLayout {
+                    alignment: center;
+                    Badge { text: tile.rotation; }
+                }
+                if tile.back: VerticalLayout {
+                    alignment: center;
+                    Badge { text: "b"; }
+                }
+                if tile.warning || tile.missing: VerticalLayout {
+                    alignment: center;
+                    WarningSign { }
+                }
+            }
+            // Focus and selection outline, drawn over the picture.
+            Rectangle {
+                border-radius: 6px;
+                border-width: tile.current ? 2px : tile.selected ? 1px : 0px;
+                border-color: Palette.accent-background;
+            }
+        }
+
+        if root.dragging && root.slot >= 0: Rectangle {
+            x: root.line-x(root.slot);
+            y: root.line-y(root.slot);
+            width: 3px;
+            height: GridMetrics.tile-height;
+            border-radius: 1.5px;
+            background: Palette.accent-background;
+        }
+
+        area := TouchArea {
+            width: flick.viewport-width;
+            height: flick.viewport-height;
+            pointer-event(event) => {
+                if (event.button != PointerEventButton.left) {
+                    return;
+                }
+                if (event.kind == PointerEventKind.down) {
+                    root.press-index = root.hit(self.mouse-x, self.mouse-y);
+                    root.press-x = self.mouse-x;
+                    root.press-y = self.mouse-y;
+                    root.dragging = false;
+                    if (root.press-index >= 0) {
+                        root.pressed(root.press-index, event.modifiers.control, event.modifiers.shift);
+                    } else {
+                        root.background-pressed();
+                    }
+                } else if (event.kind == PointerEventKind.up) {
+                    if (root.dragging) {
+                        if (root.slot >= 0) {
+                            root.dropped(root.slot);
+                        }
+                    } else if (root.press-index >= 0) {
+                        root.clicked(root.press-index, event.modifiers.control, event.modifiers.shift);
+                    }
+                    root.dragging = false;
+                    root.slot = -1;
+                    root.press-index = -1;
+                }
+            }
+            moved => {
+                if (root.press-index >= 0 && !root.dragging
+                        && (abs(self.mouse-x - root.press-x) > 6px || abs(self.mouse-y - root.press-y) > 6px)) {
+                    root.dragging = true;
+                }
+                if (root.dragging) {
+                    root.slot = root.slot-at(self.mouse-x, self.mouse-y);
+                }
+            }
+            double-clicked => {
+                let index = root.hit(self.mouse-x, self.mouse-y);
+                if (index >= 0) {
+                    root.activated(index);
+                }
+            }
+        }
+    }
+
+    // While dragging near the top or bottom edge, scroll.
+    Timer {
+        interval: 30ms;
+        running: root.dragging;
+        triggered => {
+            let y = area.mouse-y + flick.viewport-y;
+            if (y < 40px) {
+                flick.viewport-y = min(0px, flick.viewport-y + 24px);
+            } else if (y > flick.height - 40px) {
+                flick.viewport-y = max(flick.height - flick.viewport-height, flick.viewport-y - 24px);
+            }
+            root.slot = root.slot-at(area.mouse-x, area.mouse-y);
+        }
+    }
+}
+
+// The large preview of one photo, over the photo pane.
+component PreviewOverlay inherits Rectangle {
+    in property <image> source;
+    in property <bool> has-image;
+    in property <string> caption;
+    in property <string> message;
+    callback close();
+    callback step(delta: int);
+    background: #161616;
+
+    // Swallow clicks; a double-click closes, as it opened.
+    TouchArea {
+        double-clicked => { root.close(); }
+    }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Rectangle {
+            vertical-stretch: 1;
+            if root.has-image: Image {
+                width: 100%;
+                height: 100%;
+                source: root.source;
+                image-fit: contain;
+            }
+            if root.message != "": Text {
+                text: root.message;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                color: #e0e0e0;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.caption;
+                overflow: elide;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                color: #e0e0e0;
+            }
+            Button {
+                text: "Previous";
+                clicked => { root.step(-1); }
+            }
+            Button {
+                text: "Next";
+                clicked => { root.step(1); }
+            }
+            Button {
+                text: "Close";
+                clicked => { root.close(); }
+            }
+        }
+    }
+}
+
+// Label / value lines.
+component DetailList inherits VerticalLayout {
+    in property <[DetailRow]> rows;
+    spacing: 4px;
+    for row in root.rows: VerticalLayout {
+        spacing: 1px;
+        if row.label != "": Note {
+            text: row.label;
+            font-size: 0.85rem;
+        }
+        Text {
+            text: row.value;
+            wrap: word-wrap;
+            color: row.warning ? Colours.warning : Palette.foreground;
         }
     }
 }
@@ -363,7 +738,8 @@ export component MainWindow inherits Window {
     in property <bool> scans-root-problem;
     in property <bool> archive-root-problem;
 
-    // Notices (renderer fallback, settings problems, ExifTool errors), one per line.
+    // Notices (renderer fallback, settings problems, ExifTool errors, project changes), one
+    // per line.
     in property <string> notice;
 
     // Events list. events-message explains an empty or missing list.
@@ -372,12 +748,9 @@ export component MainWindow inherits Window {
     in property <string> events-message;
     in property <string> loose-scans;
 
-    // The opened event. Rows: #, file (the front, or the enhanced copy or back if there is no
-    // front), enhanced and back present (✓), warnings, existing date, its tag, orientation.
+    // The opened event.
     in property <bool> event-open;
     in property <bool> event-loading;
-    in property <[[StandardListViewItem]]> item-rows;
-    in property <[[StandardListViewItem]]> ignored-rows;
     in property <string> photos-message: "Open an event to see its photos.";
     in property <string> event-folder;
     in property <string> event-name;
@@ -385,8 +758,30 @@ export component MainWindow inherits Window {
     in property <string> event-precision;
     in property <string> event-problem;
 
+    // Photo grid and editing.
+    in property <[Tile]> tiles;
+    in property <int> grid-count;
+    in property <int> grid-columns: 1;
+    in property <bool> can-edit;
+    in property <bool> has-selection;
+    in property <string> selection-text;
+    in property <string> exclude-label: "Exclude";
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <string> detail-title;
+    in property <[DetailRow]> detail-rows;
+    in property <[DetailRow]> ignored-rows;
+
+    // Large preview.
+    in property <bool> preview-open;
+    in property <image> preview-image;
+    in property <bool> preview-has-image;
+    in property <string> preview-caption;
+    in property <string> preview-message;
+
     // Status bar. exiftool-state: 0 starting, 1 running, 2 failed.
     in property <string> summary: "No event open";
+    in property <string> save-state;
     in property <string> exiftool-text;
     in property <int> exiftool-state;
     in property <string> renderer-name;
@@ -411,16 +806,40 @@ export component MainWindow inherits Window {
     callback dialog-edited();
     callback dialog-ok();
     callback dialog-cancel();
+    callback grid-viewport(offset: length, width: length, height: length);
+    callback grid-pressed(index: int, control: bool, shift: bool);
+    callback grid-clicked(index: int, control: bool, shift: bool);
+    callback grid-activated(index: int);
+    callback grid-dropped(slot: int);
+    callback grid-background-pressed();
+    // Toolbar and menu commands: "exclude", "rotate-right", "rotate-left", "rotate-180",
+    // "rotate-reset", the same with "-all", "undo", "redo", "preview".
+    callback command(name: string);
+    // Keys for the grid and the preview; returns true if used.
+    callback key(text: string, control: bool, shift: bool) -> bool;
+    callback preview-close();
+    callback preview-step(delta: int);
 
-    // Gives the keyboard back to the main window (after the dialog closes), so F5 works.
+    // Gives the keyboard back to the main window (after the dialog closes), so keys work.
     public function focus-main() {
         keys.focus();
     }
 
+    // Scrolls the grid so the given offset is at the top.
+    public function grid-scroll-to(offset: length) {
+        grid.scroll-to(offset);
+    }
+
     keys := FocusScope {
         key-pressed(event) => {
-            if (event.text == Key.F5 && !root.dialog-open) {
+            if (root.dialog-open) {
+                return reject;
+            }
+            if (event.text == Key.F5) {
                 root.refresh-events();
+                return accept;
+            }
+            if (root.key(event.text, event.modifiers.control, event.modifiers.shift)) {
                 return accept;
             }
             reject
@@ -478,7 +897,10 @@ export component MainWindow inherits Window {
                     }
                     Button {
                         text: "Dismiss";
-                        clicked => { root.dismiss-notice(); }
+                        clicked => {
+                            root.dismiss-notice();
+                            keys.focus();
+                        }
                     }
                 }
             }
@@ -497,101 +919,245 @@ export component MainWindow inherits Window {
                 }
                 Rectangle { width: 1px; background: Palette.border; }
 
-                // Photos. Phase 2 adds the thumbnail grid; Phase 1 lists the photo items.
+                // Photos: toolbar and thumbnail grid, or the large preview.
                 Rectangle {
                     horizontal-stretch: 1;
                     background: Palette.background;
                     VerticalLayout {
                         padding: 12px;
+                        padding-bottom: 0;
                         spacing: 8px;
-                        Heading { text: "PHOTOS"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Heading {
+                                text: "PHOTOS";
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.event-open: Text {
+                                text: root.selection-text;
+                                vertical-alignment: center;
+                                color: Palette.foreground.with-alpha(0.7);
+                            }
+                        }
+                        if root.event-open && root.grid-count > 0: HorizontalLayout {
+                            spacing: 6px;
+                            Button {
+                                text: root.exclude-label;
+                                enabled: root.can-edit && root.has-selection;
+                                clicked => { root.command("exclude"); keys.focus(); }
+                            }
+                            Rectangle { width: 6px; }
+                            Text {
+                                text: "Rotate";
+                                vertical-alignment: center;
+                                color: Palette.foreground.with-alpha(0.7);
+                            }
+                            Button {
+                                text: "Left";
+                                enabled: root.can-edit && root.has-selection;
+                                clicked => { root.command("rotate-left"); keys.focus(); }
+                            }
+                            Button {
+                                text: "Right";
+                                enabled: root.can-edit && root.has-selection;
+                                clicked => { root.command("rotate-right"); keys.focus(); }
+                            }
+                            Button {
+                                text: "180°";
+                                enabled: root.can-edit && root.has-selection;
+                                clicked => { root.command("rotate-180"); keys.focus(); }
+                            }
+                            Button {
+                                text: "Reset";
+                                enabled: root.can-edit && root.has-selection;
+                                clicked => { root.command("rotate-reset"); keys.focus(); }
+                            }
+                            Rectangle { width: 6px; }
+                            Button {
+                                text: "Undo";
+                                enabled: root.can-edit && root.can-undo;
+                                clicked => { root.command("undo"); keys.focus(); }
+                            }
+                            Button {
+                                text: "Redo";
+                                enabled: root.can-edit && root.can-redo;
+                                clicked => { root.command("redo"); keys.focus(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
                         if root.photos-message != "": Note {
                             text: root.photos-message;
                             vertical-alignment: top;
-                            vertical-stretch: root.item-rows.length == 0 ? 1 : 0;
                         }
-                        if root.item-rows.length > 0: StandardTableView {
-                            vertical-stretch: 3;
-                            min-height: 120px;
-                            columns: [
-                                { title: "#", min-width: 56px, horizontal-stretch: 0 },
-                                { title: "File", min-width: 160px, horizontal-stretch: 1 },
-                                { title: "_a", min-width: 64px, horizontal-stretch: 0 },
-                                { title: "_b", min-width: 64px, horizontal-stretch: 0 },
-                                { title: "Warnings", min-width: 280px, horizontal-stretch: 2 },
-                                { title: "Existing date", min-width: 170px, horizontal-stretch: 1 },
-                                { title: "Date from", min-width: 200px, horizontal-stretch: 1 },
-                                { title: "Orientation", min-width: 130px, horizontal-stretch: 0 },
-                            ];
-                            rows: root.item-rows;
-                        }
-                        if root.ignored-rows.length > 0: Heading {
-                            text: "IGNORED (" + root.ignored-rows.length + ") · listed only, never touched";
-                        }
-                        if root.ignored-rows.length > 0: StandardTableView {
+                        Rectangle {
                             vertical-stretch: 1;
-                            min-height: 90px;
-                            max-height: 200px;
-                            columns: [
-                                { title: "Name", min-width: 200px, horizontal-stretch: 1 },
-                                { title: "Why", min-width: 200px, horizontal-stretch: 2 },
-                            ];
-                            rows: root.ignored-rows;
+                            ContextMenuArea {
+                                Menu {
+                                    MenuItem {
+                                        title: "Large preview";
+                                        enabled: root.has-selection;
+                                        activated => { root.command("preview"); }
+                                    }
+                                    MenuItem {
+                                        title: root.exclude-label;
+                                        enabled: root.can-edit && root.has-selection;
+                                        activated => { root.command("exclude"); }
+                                    }
+                                    MenuSeparator { }
+                                    MenuItem {
+                                        title: "Rotate right";
+                                        enabled: root.can-edit && root.has-selection;
+                                        activated => { root.command("rotate-right"); }
+                                    }
+                                    MenuItem {
+                                        title: "Rotate left";
+                                        enabled: root.can-edit && root.has-selection;
+                                        activated => { root.command("rotate-left"); }
+                                    }
+                                    MenuItem {
+                                        title: "Rotate 180°";
+                                        enabled: root.can-edit && root.has-selection;
+                                        activated => { root.command("rotate-180"); }
+                                    }
+                                    MenuItem {
+                                        title: "Reset rotation";
+                                        enabled: root.can-edit && root.has-selection;
+                                        activated => { root.command("rotate-reset"); }
+                                    }
+                                    Menu {
+                                        title: "All photos";
+                                        enabled: root.can-edit;
+                                        MenuItem {
+                                            title: "Rotate all right";
+                                            activated => { root.command("rotate-right-all"); }
+                                        }
+                                        MenuItem {
+                                            title: "Rotate all left";
+                                            activated => { root.command("rotate-left-all"); }
+                                        }
+                                        MenuItem {
+                                            title: "Rotate all 180°";
+                                            activated => { root.command("rotate-180-all"); }
+                                        }
+                                        MenuItem {
+                                            title: "Reset all rotations";
+                                            activated => { root.command("rotate-reset-all"); }
+                                        }
+                                    }
+                                }
+                                grid := PhotoGrid {
+                                    width: 100%;
+                                    height: 100%;
+                                    tiles: root.tiles;
+                                    count: root.grid-count;
+                                    columns: root.grid-columns;
+                                    viewport(o, w, h) => { root.grid-viewport(o, w, h); }
+                                    pressed(i, c, s) => {
+                                        keys.focus();
+                                        root.grid-pressed(i, c, s);
+                                    }
+                                    clicked(i, c, s) => { root.grid-clicked(i, c, s); }
+                                    activated(i) => { root.grid-activated(i); }
+                                    dropped(slot) => { root.grid-dropped(slot); }
+                                    background-pressed => {
+                                        keys.focus();
+                                        root.grid-background-pressed();
+                                    }
+                                }
+                            }
+                            if root.preview-open: PreviewOverlay {
+                                width: 100%;
+                                height: 100%;
+                                source: root.preview-image;
+                                has-image: root.preview-has-image;
+                                caption: root.preview-caption;
+                                message: root.preview-message;
+                                close => {
+                                    root.preview-close();
+                                    keys.focus();
+                                }
+                                step(d) => {
+                                    root.preview-step(d);
+                                    keys.focus();
+                                }
+                            }
                         }
                     }
                 }
                 Rectangle { width: 1px; background: Palette.border; }
 
-                // The event's suggested details. Editing comes in Phase 3.
+                // The event's suggested details (editing comes in Phase 3), the selected
+                // photo, and the ignored files.
                 Rectangle {
                     width: 280px;
                     background: Palette.background;
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 8px;
-                        alignment: start;
-                        Heading { text: "EVENT"; }
-                        if !root.event-open: Note {
-                            text: "Open an event to see the name and date suggested by its folder name.";
-                        }
-                        if root.event-open: GridLayout {
-                            spacing: 6px;
-                            Row {
-                                Note { text: "Name"; }
-                                Text {
-                                    text: root.event-name == "" ? "(none)" : root.event-name;
-                                    wrap: word-wrap;
-                                    color: Palette.foreground;
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            alignment: start;
+                            Heading { text: "EVENT"; }
+                            if !root.event-open: Note {
+                                text: "Open an event to see the name and date suggested by its folder name.";
+                            }
+                            if root.event-open: GridLayout {
+                                spacing: 6px;
+                                Row {
+                                    Note { text: "Name"; }
+                                    Text {
+                                        text: root.event-name == "" ? "(none)" : root.event-name;
+                                        wrap: word-wrap;
+                                        color: Palette.foreground;
+                                    }
+                                }
+                                Row {
+                                    Note { text: "Date"; }
+                                    Text {
+                                        text: root.event-date == "" ? "(none)" : root.event-date;
+                                        color: Palette.foreground;
+                                    }
+                                }
+                                Row {
+                                    Note { text: "Precision"; }
+                                    Text { text: root.event-precision; color: Palette.foreground; }
+                                }
+                                Row {
+                                    Note { text: "Folder"; }
+                                    Text {
+                                        text: root.event-folder;
+                                        wrap: word-wrap;
+                                        color: Palette.foreground;
+                                    }
                                 }
                             }
-                            Row {
-                                Note { text: "Date"; }
-                                Text {
-                                    text: root.event-date == "" ? "(none)" : root.event-date;
-                                    color: Palette.foreground;
-                                }
+                            if root.event-open: Note {
+                                text: "Suggested from the folder name.";
+                                font-size: 0.85rem;
                             }
-                            Row {
-                                Note { text: "Precision"; }
-                                Text { text: root.event-precision; color: Palette.foreground; }
+                            if root.event-problem != "": Text {
+                                text: root.event-problem;
+                                wrap: word-wrap;
+                                color: Colours.warning;
                             }
-                            Row {
-                                Note { text: "Folder"; }
-                                Text {
-                                    text: root.event-folder;
-                                    wrap: word-wrap;
-                                    color: Palette.foreground;
-                                }
+                            if root.event-open: Rectangle { height: 8px; }
+                            if root.event-open: Heading { text: "SELECTED PHOTO"; }
+                            if root.event-open && root.detail-title != "": Text {
+                                text: root.detail-title;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                                color: Palette.foreground;
                             }
-                        }
-                        if root.event-open: Note {
-                            text: "Suggested from the folder name.";
-                            font-size: 0.85rem;
-                        }
-                        if root.event-problem != "": Text {
-                            text: root.event-problem;
-                            wrap: word-wrap;
-                            color: Colours.warning;
+                            if root.event-open: DetailList { rows: root.detail-rows; }
+                            if root.ignored-rows.length > 0: Rectangle { height: 8px; }
+                            if root.ignored-rows.length > 0: Heading {
+                                text: "IGNORED (" + root.ignored-rows.length + ")";
+                            }
+                            if root.ignored-rows.length > 0: Note {
+                                text: "Listed only, never touched.";
+                                font-size: 0.85rem;
+                            }
+                            if root.ignored-rows.length > 0: DetailList { rows: root.ignored-rows; }
                         }
                     }
                 }
@@ -621,10 +1187,17 @@ export component MainWindow inherits Window {
                                 : Palette.foreground.with-alpha(0.6);
                         }
                     }
-                    Text {
-                        text: root.renderer-name;
-                        vertical-alignment: bottom;
-                        color: Palette.foreground.with-alpha(0.5);
+                    VerticalLayout {
+                        Text {
+                            text: root.save-state;
+                            horizontal-alignment: right;
+                            color: Palette.foreground.with-alpha(0.75);
+                        }
+                        Text {
+                            text: root.renderer-name;
+                            horizontal-alignment: right;
+                            color: Palette.foreground.with-alpha(0.5);
+                        }
                     }
                 }
             }

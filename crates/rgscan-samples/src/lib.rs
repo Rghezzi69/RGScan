@@ -244,6 +244,35 @@ pub fn make_library(root: &Path, size: Size) -> Result<Made, String> {
     Ok(made)
 }
 
+/// The folder made by [`make_large_event`].
+pub const LARGE_EVENT: &str = "2015-12 Large Event";
+
+/// Adds a scan folder with `count` photos (a back on every tenth) to `root`, for checking that
+/// a large event stays responsive. The folder must not exist yet.
+pub fn make_large_event(root: &Path, count: u32, size: Size) -> Result<Made, String> {
+    let dir = root.join(LARGE_EVENT);
+    if dir.exists() {
+        return Err(format!("{} already exists.", dir.display()));
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut made = Made { folders: 1, files: 0 };
+    for n in 1..=count {
+        let front = dir.join(format!("FastFoto_{n:04}.jpg"));
+        draw(size, 20, n, Side::Front)
+            .save(&front)
+            .map_err(|e| format!("{}: {e}", front.display()))?;
+        made.files += 1;
+        if n % 10 == 0 {
+            let back = dir.join(format!("FastFoto_{n:04}_b.jpg"));
+            draw(size, 20, n, Side::Back)
+                .save(&back)
+                .map_err(|e| format!("{}: {e}", back.display()))?;
+            made.files += 1;
+        }
+    }
+    Ok(made)
+}
+
 fn write_tags(files: &[(PathBuf, Vec<String>)]) -> Result<(), String> {
     let cmd = locate(None, &bundled_dirs()).map_err(|e| e.to_string())?;
     let mut tool = ExifTool::start(&cmd).map_err(|e| e.to_string())?;

@@ -9,7 +9,7 @@ copies. The original scans are never changed.
 It is built for a family collection scanned with an Epson FastFoto FF-680W, but works with any
 scanner that produces JPEG, TIFF or PNG files.
 
-**Status:** in development (Phase 1 of the [roadmap](docs/ROADMAP.md)). See the
+**Status:** in development (Phase 2 of the [roadmap](docs/ROADMAP.md)). See the
 [specification](docs/SPECIFICATION.md) for what RGScan will do.
 
 ## Building
@@ -30,6 +30,9 @@ To try RGScan without real scans, make a sample scans folder that imitates FastF
 ```
 cargo run -p rgscan-samples -- "C:/RGScan samples/01 Scans"
 ```
+
+Add `--large` to make a 1,000-photo event as well, for checking that a large event stays
+responsive.
 
 To keep a test run away from your real settings, set `RGSCAN_CONFIG_DIR` to a scratch folder
 first (shown here in PowerShell). RGScan then keeps its settings and log there, and says so in

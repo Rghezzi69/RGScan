@@ -3,6 +3,56 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
+## [0.3.0] - Unreleased (Phase 2, awaiting approval)
+
+Review and ordering.
+
+### Added
+
+- Thumbnail grid in place of Phase 1's photo table. Each tile shows the photo (with the
+  file's own orientation), its sequence number, a `b` badge for a back, a rotation badge, a
+  warning sign, and "Excluded" or "File missing". Only the tiles near the view are built, so
+  a 1,000-photo event stays responsive.
+- Thumbnails are made on up to four worker threads, the visible ones first, and kept in a
+  cache in RGScan's cache folder (`%LOCALAPPDATA%\RGScan\cache`), limited to 1 GB (oldest
+  removed first). A thumbnail embedded in the file is shown first when there is one.
+- Selection: click, Ctrl+click, Shift+click, arrow keys (with Shift to extend), Home/End,
+  Ctrl+A. The selected photo's files, existing date, orientation, rotation and warnings are
+  shown in the right-hand panel, with the ignored files below.
+- Ordering: drag and drop (with an insertion line, and scrolling near the edges), Ctrl+←/→,
+  Ctrl+Home/End.
+- Exclude and restore (Delete, or the toolbar). Excluded photos get no number; the numbers
+  after them close up.
+- Rotation right, left, 180° and reset (R, Shift+R, Ctrl+R, the toolbar, or the right-click
+  menu, which can also turn all photos). The front and its enhanced copy turn together; the
+  back is turned on its own while the large preview shows it. A warning for PNG files.
+- Undo and redo (Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z, and the toolbar), up to 200 steps per open
+  event.
+- Large preview (Enter, double-click or the menu): fitted to the window, B for the back, E
+  for the enhanced copy, ← → for the other photos, Esc to close. The neighbours are loaded
+  ahead.
+- Project files in `<archive root>\_RGScan\projects`, created at the first change and saved
+  after every change. An event with a project file is shown as *in progress* in the events
+  list. Reopening an event restores its order, exclusions and rotations.
+- Items whose files are missing are never dropped: they keep their place and choices, are
+  listed in a notice and shown as missing, and come back when the files reappear. New files
+  are added at the end. Nothing is saved while the scan folder or the scans root is
+  unavailable (the maintainer's decisions, 2026-12-01).
+- A project file that cannot be read, or that was made by a newer RGScan, is left as it is.
+- `rgscan-samples --large` adds a 1,000-photo event.
+- With `RGSCAN_CONFIG_DIR` set, the thumbnail cache is in `<dir>\cache` too.
+
+### Changed
+
+- Phase 1's photo table and ignored-files table are replaced by the grid and the right-hand
+  panel (the maintainer's decision, 2026-12-01). Phase 3's preview table brings back a table
+  view.
+
+### Docs
+
+- SPECIFICATION §12.2 (keys), §12.3 (worker threads instead of rayon, the cache) and §13
+  (project file rules); ROADMAP Phase 2.
+
 ## [0.2.0] - 2026-12-01 (Phase 1)
 
 Library and event loading.

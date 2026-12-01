@@ -19,6 +19,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 rfd.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true
 # Same Slint as RGView, but only the OpenGL (FemtoVG) and software renderers: no wgpu
 # (the maintainer's decision, 2026-11-30).
 slint = { version = "1.19", default-features = false, features = [

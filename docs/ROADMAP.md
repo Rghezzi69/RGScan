@@ -35,6 +35,8 @@ There are no features planned after 1.0. Anything new needs a spec change first.
 - Reorder (drag and drop, keyboard), exclude/restore, multi-select.
 - Rotation by orientation flag (right, left, 180°, reset; selected or all), shown in thumbnails and preview. PNG warning.
 - Project file created and auto-saved. Order, exclusions and rotations persist when the event is reopened. Undo/redo.
+- Thumbnails on worker threads with a 1 GB cache; the project file is created at the first change; the back is rotated on its own in the large preview (the maintainer's decisions, 2026-12-01).
+- Missing files never drop items: they keep their place and choices and come back when the files reappear. Nothing is saved while the scan folder or scans root is unavailable.
 
 **Done when:** an event of 1,000 photos stays responsive, and all choices survive closing and reopening the app.
 

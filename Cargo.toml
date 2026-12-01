@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
@@ -33,9 +33,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 tracing-appender = "0.2"
 rfd = "0.18"
 tempfile = "3"
-# Test pictures (sample library and test fixtures) only; RGScan itself does not decode images
-# until Phase 2.
+# Decodes scans for thumbnails and previews (and makes the test pictures).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+# Reads the small thumbnail embedded in a scan's EXIF data, as in RGView.
+kamadak-exif = "0.6"
 sha2 = "0.10"
 
 [workspace.lints.clippy]
@@ -51,3 +52,18 @@ lto = "thin"
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+# Optimise only the image crates in debug builds, so thumbnails are usable while developing
+# (as in RGView).
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+[profile.dev.package.zune-core]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.tiff]
+opt-level = 2
+[profile.dev.package.weezl]
+opt-level = 2

@@ -321,23 +321,29 @@ Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI cra
 | Ctrl+← / Ctrl+→ | Move selected item(s) left / right |
 | Home / End with Ctrl | Move selected to beginning / end |
 | Delete | Exclude / restore |
-| R / Shift+R / Ctrl+R | Rotate right / left / 180° |
+| R / Shift+R / Ctrl+R | Rotate right / left / 180° (the back, while the large preview shows it) |
+| Ctrl+A | Select all |
 | A | Set selected item as anchor |
-| Enter | Large preview |
+| Enter | Large preview (Enter or Esc closes it; ← → move between photos) |
 | B / E | Show back / enhanced in large preview |
 | Ctrl+Z / Ctrl+Y | Undo / redo (project edits) |
 
 ### 12.3 Thumbnails
 
-- Generated in the background with rayon. The embedded EXIF thumbnail is used first if it is big enough; otherwise the image is decoded and resized.
-- Cached in the OS cache folder, keyed by path, size and modified time. The cache never writes beside the scans.
+- Generated in the background on a small pool of worker threads (at most four), as in RGView's loader: the visible thumbnails first, then the rest of the event, and the queue is dropped when another event is opened (the maintainer's decision, 2026-12-01; this replaces rayon). The embedded EXIF thumbnail is shown first if it is big enough, then the image is decoded and reduced to 256 pixels on its longer side.
+- The file's own orientation tag is applied to thumbnails and previews; RGScan's rotation is applied on top.
+- Cached in RGScan's cache folder (`%LOCALAPPDATA%\RGScan\cache` on Windows, or `<dir>/cache` with `RGSCAN_CONFIG_DIR`), keyed by path, size, modified time and orientation. The cache is limited to 1 GB; when it is over the limit, the oldest thumbnails are removed at start-up. The cache never writes beside the scans.
 - Must stay responsive with 1,000 photos in one event.
 
 ## 13. Persistence
 
 - **App settings:** OS config folder (`%APPDATA%\RGScan\settings.json` on Windows). Holds the roots, ExifTool path, defaults, template, front-version policy, creator/copyright and window layout.
-- **For development and testing only:** if the environment variable `RGSCAN_CONFIG_DIR` is set, settings go in `<dir>/config` and the application log in `<dir>/logs` instead, and the window title says so. Tests and manual test runs use it so they never touch the real settings.
+- **For development and testing only:** if the environment variable `RGSCAN_CONFIG_DIR` is set, settings go in `<dir>/config`, the application log in `<dir>/logs` and the thumbnail cache in `<dir>/cache` instead, and the window title says so. Tests and manual test runs use it so they never touch the real settings.
 - **Project files:** `_RGScan\projects\<id>.rgscan.json`. Holds the source folder(s), a fingerprint of the folder (names and sizes, so a moved drive is recognised), order, exclusions, rotations, anchors, event fields, existing-date decisions, export state and schema version.
+  - A project file is created at the first change to an event, not when the event is only opened. `<id>` is the folder name made safe for a file name plus a random suffix; the project is found by the source folder it records (relative to the scans root), not by its file name. An event with a project file is shown as *in progress*.
+  - Photo items are known by their main file name. Items are never dropped because their files are missing: a missing item keeps its place, exclusion and rotation, is listed in a notice and shown in the grid as missing, and comes back as it was when its files reappear (the maintainer's decision, 2026-12-01). New files are added at the end.
+  - If the event's scan folder or the scans root is unavailable, the project file is not changed at all (the maintainer's decision, 2026-12-01). Edits stay in memory while RGScan is open, with a notice.
+  - A project file that cannot be read, or that was made by a newer RGScan, is left as it is.
 - Saves happen automatically after each change, atomically (write to a temporary file, then rename).
 
 ## 14. Architecture

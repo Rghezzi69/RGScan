@@ -2418,6 +2418,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kamadak-exif"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8772c92c0f41c4a672cbdee6728253e5ae8fcc1c5eb5c6c676579565684bbf68"
+dependencies = [
+ "mutate_once",
+]
+
+[[package]]
 name = "keyboard-types"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2684,6 +2693,12 @@ dependencies = [
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "mutate_once"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 
 [[package]]
 name = "naga"
@@ -3760,8 +3775,10 @@ dependencies = [
 
 [[package]]
 name = "rgscan-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "image",
+ "kamadak-exif",
  "rfd",
  "rgscan-core",
  "rgscan-files",
@@ -3779,7 +3796,7 @@ dependencies = [
 
 [[package]]
 name = "rgscan-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3788,7 +3805,7 @@ dependencies = [
 
 [[package]]
 name = "rgscan-files"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "directories",
  "dunce",
@@ -3802,7 +3819,7 @@ dependencies = [
 
 [[package]]
 name = "rgscan-metadata"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "rgscan-core",
@@ -3814,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "rgscan-samples"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "rgscan-metadata",

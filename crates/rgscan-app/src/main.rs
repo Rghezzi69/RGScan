@@ -14,9 +14,11 @@
 
 mod app;
 mod event_loader;
+mod event_view;
 mod exiftool_service;
 mod logging;
 mod renderer;
+mod thumbnails;
 
 use std::env;
 use std::process::ExitCode;
@@ -57,6 +59,7 @@ fn main() -> ExitCode {
     }
     tracing::info!("settings folder: {}", dirs.config.display());
     tracing::info!("log folder: {}", dirs.logs.display());
+    tracing::info!("cache folder: {}", dirs.cache.display());
 
     let code = run(dirs, guard, areas);
     tracing::info!("RGScan exiting ({code:?})");

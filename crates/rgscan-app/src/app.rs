@@ -1,29 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The window's controller: the roots in the header, the first-run / Settings dialog, the
-//! ExifTool status, notices, and (Phase 1) the events list and the opened event.
+//! ExifTool status, notices, the events list, and the open event (Phase 2: the thumbnail grid,
+//! ordering, exclusion, rotation, undo, the large preview, and saving the project file).
 //!
 //! The GUI does no file access on the UI thread: listing folders, opening events, checking
-//! folders and saving settings run on background threads, and their results come back through
-//! [`post`]. Each background job carries a generation number, so a result that arrives after
-//! the user has moved on is dropped.
+//! folders, making thumbnails and saving settings and projects run on background threads, and
+//! their results come back through [`post`]. Each background job carries a generation number,
+//! so a result that arrives after the user has moved on is dropped.
 
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
-use rgscan_core::model::PhotoItem;
+use rgscan_core::arrangement::{Arrangement, Side};
+use rgscan_core::paths::CASE_INSENSITIVE;
+use rgscan_core::project::{ProjectFile, project_id, reconcile};
+use rgscan_core::selection::Move;
 use rgscan_core::settings::Settings;
+use rgscan_files::own_file::OwnFileError;
+use rgscan_files::project_store::{ProjectStore, SaveError, SaveRequest};
 use rgscan_files::roots::{Roots, validate_roots};
 use rgscan_files::scan::{EventFolder, RootListing, list_scans_root};
 use rgscan_files::settings_store::SettingsStore;
-use rgscan_files::{AppDirs, ScansGuard};
-use slint::{ComponentHandle, ModelRc, SharedString, StandardListViewItem, VecModel};
+use rgscan_files::thumb_cache::{CACHE_LIMIT_BYTES, ThumbCache};
+use rgscan_files::{AppDirs, OwnAreas, ScansGuard};
+use slint::platform::Key;
+use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 
 use crate::event_loader::{LoadedEvent, load_event};
+use crate::event_view::{
+    EventView, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED, ROLE_FRONT, current_items,
+};
 use crate::exiftool_service::{ExifToolService, Status};
-use crate::{EventRow, MainWindow};
+use crate::thumbnails::{Done, Workers};
+use crate::{DetailRow, EventRow, MainWindow};
 
 thread_local! {
     static APP: RefCell<Option<Rc<RefCell<App>>>> = const { RefCell::new(None) };
@@ -52,6 +66,30 @@ enum Field {
 /// The dialog's inputs, with the checked roots, once they have been found valid.
 type Validated = (String, String, String, Roots);
 
+/// What opening an event found, made on a background thread.
+pub struct Opened {
+    loaded: LoadedEvent,
+    reconciled: rgscan_core::project::Reconciled,
+    project: ProjectLink,
+    /// A project file was found for this folder.
+    existed: bool,
+    /// The project files could not be listed.
+    index_problem: Option<String>,
+}
+
+/// One project save, for the saver thread.
+struct SaveJob {
+    /// Which event (its folder path), to match the result to the open event.
+    event: PathBuf,
+    folder_name: String,
+    /// The project file, or None for the first save (the saver picks the name).
+    path: Option<PathBuf>,
+    project: ProjectFile,
+    store: ProjectStore,
+    source_dir: PathBuf,
+    scans_root: PathBuf,
+}
+
 pub struct App {
     window: slint::Weak<MainWindow>,
     dirs: AppDirs,
@@ -59,17 +97,22 @@ pub struct App {
     can_save: bool,
     guard: ScansGuard,
     saver: Sender<Settings>,
+    project_saver: Sender<SaveJob>,
     exiftool: Option<ExifToolService>,
+    workers: Option<Workers>,
     notices: Vec<String>,
     exiftool_notice: Option<String>,
     validation: u64,
     validated: Option<Validated>,
     /// The scan folders, as listed last.
     events: Vec<EventFolder>,
+    /// The folders (by [`folder_key`]) that have a project file.
+    in_progress: HashSet<String>,
     listing: u64,
     /// The event that is open (or opening), by its folder.
     open: Option<PathBuf>,
     opening: u64,
+    view: Option<EventView>,
 }
 
 /// What `main` hands to the app.
@@ -87,18 +130,102 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-fn rows(rows: Vec<Vec<String>>) -> ModelRc<ModelRc<StandardListViewItem>> {
-    let rows: Vec<ModelRc<StandardListViewItem>> = rows
-        .into_iter()
-        .map(|cells| {
-            let cells: Vec<StandardListViewItem> = cells
-                .into_iter()
-                .map(|c| StandardListViewItem::from(SharedString::from(c)))
-                .collect();
-            ModelRc::new(VecModel::from(cells))
-        })
-        .collect();
+/// Folder names compared as the file system does.
+fn folder_key(name: &str) -> String {
+    if CASE_INSENSITIVE { name.to_lowercase() } else { name.to_string() }
+}
+
+fn detail_rows(rows: Vec<DetailRow>) -> ModelRc<DetailRow> {
     ModelRc::new(VecModel::from(rows))
+}
+
+/// A random number for project file names.
+fn random_u32() -> u32 {
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    h.finish() as u32
+}
+
+/// The saver thread for project files. Several saves of one event waiting together become
+/// the last one. The first save of an event creates its file under a new name; later saves
+/// replace it.
+fn spawn_project_saver() -> Sender<SaveJob> {
+    let (tx, rx) = mpsc::channel::<SaveJob>();
+    thread::Builder::new()
+        .name("project-saver".into())
+        .spawn(move || {
+            let mut created: HashMap<PathBuf, (PathBuf, String)> = HashMap::new();
+            while let Ok(first) = rx.recv() {
+                let mut jobs = vec![first];
+                jobs.extend(rx.try_iter());
+                let mut last: Vec<SaveJob> = Vec::new();
+                for job in jobs {
+                    last.retain(|j| j.event != job.event);
+                    last.push(job);
+                }
+                for job in last {
+                    let event = job.event.clone();
+                    let result = save_project(&mut created, job);
+                    post(move |app| app.project_saved(event, result));
+                }
+            }
+        })
+        .expect("could not start the project saver");
+    tx
+}
+
+fn save_project(
+    created: &mut HashMap<PathBuf, (PathBuf, String)>,
+    mut job: SaveJob,
+) -> Result<(PathBuf, String), String> {
+    let request = |project: ProjectFile, path: PathBuf, create: bool, job: &SaveJob| SaveRequest {
+        project,
+        path,
+        create,
+        source_dir: job.source_dir.clone(),
+        scans_root: job.scans_root.clone(),
+    };
+    if job.path.is_none()
+        && let Some((path, id)) = created.get(&job.event)
+    {
+        job.path = Some(path.clone());
+        job.project.id = id.clone();
+    }
+    if let Some(path) = job.path.clone() {
+        let id = job.project.id.clone();
+        let r = request(job.project.clone(), path.clone(), false, &job);
+        return match job.store.save(&r) {
+            Ok(()) => {
+                tracing::info!("project saved: {}", path.display());
+                Ok((path, id))
+            }
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    for _ in 0..5 {
+        let id = project_id(&job.folder_name, random_u32());
+        job.project.id = id.clone();
+        let path = job.store.path_for(&id);
+        match job.store.save(&request(job.project.clone(), path.clone(), true, &job)) {
+            Ok(()) => {
+                tracing::info!("project created: {}", path.display());
+                created.insert(job.event.clone(), (path.clone(), id.clone()));
+                return Ok((path, id));
+            }
+            Err(SaveError::Own(OwnFileError::Exists(_))) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("no free project file name was found".into())
+}
+
+/// Is `text` (a key event's text) this key?
+fn is_key(text: &str, key: Key) -> bool {
+    SharedString::from(key).as_str() == text
 }
 
 impl App {
@@ -126,6 +253,25 @@ impl App {
             post(move |app| app.exiftool_status(status));
         });
 
+        let cache = ThumbCache::new(
+            dirs.cache.join("thumbs"),
+            OwnAreas::new(guard.clone()).with_area(&dirs.cache),
+        );
+        let pruning = cache.clone();
+        thread::spawn(move || match pruning.prune(CACHE_LIMIT_BYTES) {
+            Ok(p) if p.files > 0 => tracing::info!(
+                "thumbnail cache: removed {} old thumbnails ({} → {} bytes)",
+                p.files,
+                p.bytes_before,
+                p.bytes_after
+            ),
+            Ok(p) => tracing::info!("thumbnail cache: {} bytes", p.bytes_before),
+            Err(e) => tracing::warn!("thumbnail cache: {e}"),
+        });
+        let workers = Workers::start(Some(cache), Workers::default_threads(), |done| {
+            post(move |app| app.image_done(done));
+        });
+
         window.set_renderer_name(renderer_name.into());
         if let Some(dir) = &dirs.overridden_by {
             window.set_test_config_dir(dir.display().to_string().into());
@@ -138,15 +284,19 @@ impl App {
             can_save,
             guard,
             saver,
+            project_saver: spawn_project_saver(),
             exiftool: Some(exiftool),
+            workers: Some(workers),
             notices,
             exiftool_notice: None,
             validation: 0,
             validated: None,
             events: Vec::new(),
+            in_progress: HashSet::new(),
             listing: 0,
             open: None,
             opening: 0,
+            view: None,
         };
         APP.with(|a| *a.borrow_mut() = Some(Rc::new(RefCell::new(app))));
 
@@ -160,6 +310,22 @@ impl App {
         window.on_dialog_edited(|| with_app(App::validate));
         window.on_dialog_ok(|| with_app(App::dialog_ok));
         window.on_dialog_cancel(|| with_app(App::dialog_cancel));
+        window.on_grid_viewport(|o, w, h| with_app(move |app| app.grid_viewport(o, w, h)));
+        window.on_grid_pressed(|i, c, s| with_app(move |app| app.grid_pressed(i, c, s)));
+        window.on_grid_clicked(|i, c, s| with_app(move |app| app.grid_clicked(i, c, s)));
+        window.on_grid_activated(|i| with_app(move |app| app.open_preview(i as usize)));
+        window.on_grid_dropped(|slot| {
+            with_app(move |app| app.edit(|a, sel| a.move_to(sel, slot.max(0) as usize)))
+        });
+        window.on_grid_background_pressed(|| with_app(App::clear_selection));
+        window.on_command(|name| with_app(move |app| app.command(&name)));
+        window.on_key(|text, control, shift| {
+            let mut used = false;
+            with_app(|app| used = app.key(&text, control, shift));
+            used
+        });
+        window.on_preview_close(|| with_app(App::close_preview));
+        window.on_preview_step(|d| with_app(move |app| app.preview_step(d)));
 
         with_app(|app| {
             app.show_notices();
@@ -171,13 +337,18 @@ impl App {
         });
     }
 
-    /// Removes the app and stops ExifTool. Call after the event loop has ended.
+    /// Removes the app and stops ExifTool and the thumbnail workers. Call after the event loop
+    /// has ended.
     pub fn uninstall() {
         let app = APP.with(|a| a.borrow_mut().take());
-        if let Some(app) = app
-            && let Some(exiftool) = app.borrow_mut().exiftool.take()
-        {
-            exiftool.stop();
+        if let Some(app) = app {
+            let mut app = app.borrow_mut();
+            if let Some(exiftool) = app.exiftool.take() {
+                exiftool.stop();
+            }
+            if let Some(workers) = app.workers.take() {
+                workers.stop();
+            }
         }
     }
 
@@ -265,7 +436,8 @@ impl App {
         });
     }
 
-    /// Lists the scan folders again (Refresh, F5, or after the scans root changed).
+    /// Lists the scan folders again (Refresh, F5, or after the roots changed), with which of
+    /// them have a project file.
     fn refresh_events(&mut self) {
         let Some(w) = self.window.upgrade() else { return };
         self.listing += 1;
@@ -277,14 +449,47 @@ impl App {
         if self.events.is_empty() {
             w.set_events_message("Looking for scan folders…".into());
         }
+        let store =
+            self.settings.archive_root.as_ref().map(|a| ProjectStore::new(a, self.guard.clone()));
         thread::spawn(move || {
             let result = list_scans_root(&root).map_err(|e| {
                 tracing::warn!("listing {}: {e}", root.display());
                 format!("The scans root could not be read: {e}. If it is on an external drive, check that the drive is connected, then press Refresh.")
             });
+            let mut in_progress = HashSet::new();
+            let mut problems = Vec::new();
+            if let Some(store) = store {
+                match store.index() {
+                    Ok(index) => {
+                        in_progress = index
+                            .projects
+                            .iter()
+                            .map(|(_, p)| folder_key(&p.source.folder))
+                            .collect();
+                        for (path, e) in index.unreadable {
+                            tracing::warn!("unreadable project file {}: {e}", path.display());
+                            problems.push(format!(
+                                "A project file could not be read, so it is left as it is: {} ({e}).",
+                                path.display()
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("listing {}: {e}", store.dir().display());
+                        problems.push(format!(
+                            "The project files in {} could not be read: {e}.",
+                            store.dir().display()
+                        ));
+                    }
+                }
+            }
             post(move |app| {
                 if generation != app.listing {
                     return;
+                }
+                app.in_progress = in_progress;
+                for p in problems {
+                    app.add_notice(p);
                 }
                 match result {
                     Ok(listing) => {
@@ -311,11 +516,9 @@ impl App {
         let Some(w) = self.window.upgrade() else { return };
         let RootListing { events, loose_scans } = listing;
         w.set_loose_scans(loose_scans_warning(loose_scans).into());
-        let model: Vec<EventRow> =
-            events.iter().map(|e| EventRow { name: e.name.as_str().into(), status: 0 }).collect();
-        w.set_events(ModelRc::new(VecModel::from(model)));
-        w.set_events_message(message.into());
         self.events = events;
+        self.show_event_rows();
+        w.set_events_message(message.into());
         // Keep the open event if its folder is still there.
         let selected =
             self.open.as_ref().and_then(|p| self.events.iter().position(|e| &e.path == p));
@@ -325,18 +528,40 @@ impl App {
         }
     }
 
+    fn show_event_rows(&self) {
+        let Some(w) = self.window.upgrade() else { return };
+        let model: Vec<EventRow> = self
+            .events
+            .iter()
+            .map(|e| EventRow {
+                name: e.name.as_str().into(),
+                status: i32::from(self.in_progress.contains(&folder_key(&e.name))),
+            })
+            .collect();
+        w.set_events(ModelRc::new(VecModel::from(model)));
+    }
+
     fn close_event(&mut self) {
         let Some(w) = self.window.upgrade() else { return };
         self.open = None;
         self.opening += 1;
+        self.view = None;
+        if let Some(workers) = &self.workers {
+            workers.set_thumbs(self.opening, Vec::new());
+        }
         w.set_selected_event(-1);
         w.set_event_open(false);
         w.set_event_loading(false);
-        w.set_item_rows(rows(Vec::new()));
-        w.set_ignored_rows(rows(Vec::new()));
+        w.set_preview_open(false);
+        w.set_grid_count(0);
+        w.set_tiles(ModelRc::default());
+        w.set_ignored_rows(detail_rows(Vec::new()));
+        w.set_detail_rows(detail_rows(Vec::new()));
+        w.set_detail_title("".into());
         w.set_photos_message("Open an event to see its photos.".into());
         w.set_event_problem("".into());
         w.set_summary("No event open".into());
+        w.set_save_state("".into());
     }
 
     fn open_event(&mut self, index: i32) {
@@ -348,94 +573,530 @@ impl App {
         let Some(reader) = self.exiftool.as_ref().map(ExifToolService::reader) else { return };
         w.set_selected_event(index);
         w.set_event_loading(true);
+        w.set_preview_open(false);
         w.invoke_focus_main();
         self.open = Some(folder.path.clone());
         self.opening += 1;
         let generation = self.opening;
         let grouping = self.settings.group_suffixes;
+        let store =
+            self.settings.archive_root.as_ref().map(|a| ProjectStore::new(a, self.guard.clone()));
         tracing::info!("opening {}", folder.path.display());
         thread::spawn(move || {
-            let result = load_event(&folder, grouping, |paths| reader.read(paths));
+            let result = load_event(&folder, grouping, |paths| reader.read(paths)).map(|loaded| {
+                let mut index_problem = None;
+                let index = match store.map(|s| s.index()) {
+                    Some(Ok(index)) => index,
+                    Some(Err(e)) => {
+                        index_problem = Some(e.to_string());
+                        Default::default()
+                    }
+                    None => Default::default(),
+                };
+                let (current, present) = current_items(&loaded);
+                let (saved, project, existed) = match index.find(&folder.name) {
+                    Some((path, p)) => (
+                        p.items.clone(),
+                        ProjectLink {
+                            path: Some(path.clone()),
+                            id: Some(p.id.clone()),
+                            can_update: p.can_update(),
+                        },
+                        true,
+                    ),
+                    None => {
+                        (Vec::new(), ProjectLink { can_update: true, ..Default::default() }, false)
+                    }
+                };
+                let reconciled = reconcile(&saved, &current, &present);
+                Opened { loaded, reconciled, project, existed, index_problem }
+            });
             post(move |app| app.event_loaded(generation, result));
         });
     }
 
-    fn event_loaded(&mut self, generation: u64, result: Result<LoadedEvent, String>) {
+    fn event_loaded(&mut self, generation: u64, result: Result<Opened, String>) {
         if generation != self.opening {
             return;
         }
         let Some(w) = self.window.upgrade() else { return };
         w.set_event_loading(false);
-        let event = match result {
-            Ok(e) => e,
+        let opened = match result {
+            Ok(o) => o,
             Err(message) => {
                 tracing::warn!("{message}");
+                self.view = None;
                 w.set_event_open(false);
-                w.set_item_rows(rows(Vec::new()));
-                w.set_ignored_rows(rows(Vec::new()));
+                w.set_grid_count(0);
+                w.set_tiles(ModelRc::default());
+                w.set_ignored_rows(detail_rows(Vec::new()));
                 w.set_photos_message(message.into());
                 w.set_summary("The event could not be opened".into());
                 return;
             }
         };
-        let item_rows = event
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| self.item_row(&event, i, item))
-            .collect();
-        w.set_item_rows(rows(item_rows));
-        w.set_ignored_rows(rows(
-            event.ignored.iter().map(|e| vec![e.name.clone(), e.reason.to_string()]).collect(),
-        ));
-        w.set_photos_message(
-            if event.items.is_empty() { "This folder has no JPEG, TIFF or PNG scans." } else { "" }
-                .into(),
-        );
+        let Opened { loaded, reconciled, project, existed, index_problem } = opened;
+        let name = loaded.folder.name.clone();
+        if let Some(e) = index_problem {
+            self.add_notice(format!(
+                "The project files could not be read ({e}). Changes to {name} may not be saved."
+            ));
+        }
+        if existed {
+            if let Some(n) = reconciled_notice(&name, &reconciled.added, &reconciled.missing) {
+                self.add_notice(n);
+            }
+            tracing::info!(
+                "{name}: project found; {} added, {} missing",
+                reconciled.added.len(),
+                reconciled.missing.len()
+            );
+        }
+        if !project.can_update {
+            self.add_notice(format!(
+                "The project file of {name} was made by a newer version of RGScan. The event is shown, but changes are not allowed, so the file is not changed."
+            ));
+        }
 
-        let s = &event.suggestion;
+        w.set_ignored_rows(detail_rows(
+            loaded
+                .ignored
+                .iter()
+                .map(|e| DetailRow {
+                    label: e.reason.to_string().into(),
+                    value: e.name.as_str().into(),
+                    warning: false,
+                })
+                .collect(),
+        ));
+        let s = &loaded.suggestion;
         w.set_event_open(true);
-        w.set_event_folder(event.folder.name.as_str().into());
+        w.set_event_folder(loaded.folder.name.as_str().into());
         w.set_event_name(s.name.as_str().into());
         w.set_event_date(s.date.map(|d| d.to_string()).unwrap_or_default().into());
         w.set_event_precision(s.precision().label().into());
-        w.set_event_problem(event.metadata_problem.clone().unwrap_or_default().into());
+        w.set_event_problem(loaded.metadata_problem.clone().unwrap_or_default().into());
+        w.set_can_edit(project.can_update);
+        w.set_save_state(
+            if existed { "Saved" } else { "Not saved yet: saved after the first change" }.into(),
+        );
 
-        let backs = event.items.iter().filter(|i| i.back.is_some()).count();
-        let enhanced = event.items.iter().filter(|i| i.enhanced.is_some()).count();
-        let warnings = event.items.iter().filter(|i| !i.warnings.is_empty()).count();
-        let summary = [
-            plural(event.items.len(), "photo", "photos"),
-            plural(backs, "back", "backs"),
-            format!("{enhanced} enhanced"),
-            format!("{} ignored", event.ignored.len()),
-            plural(warnings, "warning", "warnings"),
-        ]
-        .join(" · ");
-        tracing::info!("opened {}: {summary}", event.folder.path.display());
-        w.set_summary(summary.into());
+        let view = EventView::new(loaded, reconciled, project, generation);
+        w.set_photos_message(
+            if view.len() == 0 { "This folder has no JPEG, TIFF or PNG scans." } else { "" }.into(),
+        );
+        self.view = Some(view);
+        w.invoke_grid_scroll_to(0.0);
+        self.refresh_grid();
+        self.request_thumbs();
+        if let Some(v) = &self.view {
+            tracing::info!("opened {}: {}", v.loaded.folder.path.display(), w.get_summary());
+        }
     }
 
-    /// #, file, `_a` ✓, `_b` ✓, warnings, existing date, its tag, orientation. The file is the
-    /// front, or the enhanced copy or back when there is no front.
-    fn item_row(&self, event: &LoadedEvent, index: usize, item: &PhotoItem) -> Vec<String> {
-        let tick = |f: &Option<rgscan_core::model::ScanFile>| {
-            if f.is_some() { "✓" } else { "" }.to_string()
+    /// Updates everything the grid, toolbar, details panel and status bar show.
+    fn refresh_grid(&mut self) {
+        let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_mut()) else { return };
+        w.set_grid_count(view.len() as i32);
+        w.set_grid_columns(view.columns as i32);
+        w.set_tiles(ModelRc::new(VecModel::from(view.tiles())));
+        w.set_has_selection(!view.selection.is_empty());
+        w.set_selection_text(view.selection_text().into());
+        w.set_exclude_label(view.exclude_label().into());
+        w.set_can_undo(view.arrangement.can_undo());
+        w.set_can_redo(view.arrangement.can_redo());
+        let (title, rows) = view.details();
+        w.set_detail_title(title.into());
+        w.set_detail_rows(detail_rows(rows));
+
+        let entries: Vec<_> = view.arrangement.iter().collect();
+        let excluded = entries.iter().filter(|e| e.record.excluded).count();
+        let missing = entries
+            .iter()
+            .filter(|e| e.presence == rgscan_core::project::Presence::Missing)
+            .count();
+        let items = &view.loaded.items;
+        let backs = items.iter().filter(|i| i.back.is_some()).count();
+        let enhanced = items.iter().filter(|i| i.enhanced.is_some()).count();
+        let warnings = items.iter().filter(|i| !i.warnings.is_empty()).count();
+        let mut parts = vec![
+            plural(view.len(), "photo", "photos"),
+            plural(backs, "back", "backs"),
+            format!("{enhanced} enhanced"),
+            format!("{excluded} excluded"),
+        ];
+        if missing > 0 {
+            parts.push(format!("{missing} missing"));
+        }
+        parts.push(format!("{} ignored", view.loaded.ignored.len()));
+        parts.push(plural(warnings, "warning", "warnings"));
+        w.set_summary(parts.join(" · ").into());
+    }
+
+    fn request_thumbs(&self) {
+        if let (Some(view), Some(workers)) = (&self.view, &self.workers) {
+            workers.set_thumbs(view.generation, view.thumb_jobs());
+        }
+    }
+
+    fn grid_viewport(&mut self, offset: f32, width: f32, height: f32) {
+        let Some(view) = self.view.as_mut() else { return };
+        view.set_viewport(offset, width, height);
+        self.refresh_tiles();
+        self.request_thumbs();
+    }
+
+    /// Updates only the tiles (after scrolling or a thumbnail).
+    fn refresh_tiles(&mut self) {
+        let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_mut()) else { return };
+        w.set_grid_columns(view.columns as i32);
+        w.set_tiles(ModelRc::new(VecModel::from(view.tiles())));
+    }
+
+    fn image_done(&mut self, done: Done) {
+        let Some(view) = self.view.as_mut() else { return };
+        match done {
+            Done::Thumb { generation, key, image, sharp } => {
+                if generation == view.generation && view.thumb_done(key, image, sharp) {
+                    self.refresh_tiles();
+                }
+            }
+            Done::Preview { generation, job, image } => {
+                if generation == view.generation {
+                    view.preview_done(&job, image);
+                    self.show_preview();
+                }
+            }
+        }
+    }
+
+    fn scroll_to_current(&self) {
+        let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_ref()) else { return };
+        if let Some(offset) = view.selection.current().and_then(|p| view.scroll_for(p)) {
+            w.invoke_grid_scroll_to(offset);
+        }
+    }
+
+    fn grid_pressed(&mut self, index: i32, control: bool, shift: bool) {
+        let Some(view) = self.view.as_mut() else { return };
+        let Ok(pos) = usize::try_from(index) else { return };
+        if control || shift {
+            view.selection.click(pos, control, shift);
+        } else if !view.selection.contains(pos) {
+            view.selection.select_only(pos);
+        }
+        self.refresh_grid();
+    }
+
+    /// A click without a drag: a plain click leaves only that photo selected.
+    fn grid_clicked(&mut self, index: i32, control: bool, shift: bool) {
+        let Some(view) = self.view.as_mut() else { return };
+        let Ok(pos) = usize::try_from(index) else { return };
+        if !control && !shift {
+            view.selection.select_only(pos);
+            self.refresh_grid();
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        if let Some(view) = self.view.as_mut() {
+            view.selection.clear();
+            self.refresh_grid();
+        }
+    }
+
+    /// Applies an edit to the selection, keeps the same photos selected, and saves.
+    fn edit(&mut self, f: impl FnOnce(&mut Arrangement, &BTreeSet<usize>) -> bool) {
+        let Some(view) = self.view.as_mut() else { return };
+        if !view.project.can_update {
+            return;
+        }
+        let old_keys: Vec<String> =
+            view.arrangement.iter().map(|e| e.record.file.clone()).collect();
+        let selected = view.selection.selected().clone();
+        if !f(&mut view.arrangement, &selected) {
+            return;
+        }
+        view.arrangement_changed();
+        let positions = view.arrangement.positions();
+        view.selection.remap(|p| old_keys.get(p).and_then(|k| positions.get(k).copied()));
+        self.refresh_grid();
+        self.scroll_to_current();
+        if self.view.as_ref().is_some_and(|v| v.preview.is_some()) {
+            self.request_previews();
+            self.show_preview();
+        }
+        self.save_project();
+    }
+
+    fn save_project(&mut self) {
+        let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_ref()) else { return };
+        let (Some(archive), Some(scans)) = (&self.settings.archive_root, &self.settings.scans_root)
+        else {
+            w.set_save_state("Not saved: choose the archive root in Settings".into());
+            return;
         };
-        let main = event.metadata_of(&item.main_file().name);
-        let date = main.and_then(|m| m.existing_date());
-        let orientation = main.and_then(|m| m.orientation_label()).unwrap_or_default().to_string();
-        let warnings: Vec<String> = item.warnings.iter().map(ToString::to_string).collect();
-        vec![
-            format!("{:04}", index + 1),
-            item.main_file().name.clone(),
-            tick(&item.enhanced),
-            tick(&item.back),
-            warnings.join(" "),
-            date.as_ref().map(|d| d.value.to_string()).unwrap_or_default(),
-            date.map(|d| d.source.tag().to_string()).unwrap_or_default(),
-            orientation,
-        ]
+        let job = SaveJob {
+            event: view.loaded.folder.path.clone(),
+            folder_name: view.loaded.folder.name.clone(),
+            path: view.project.path.clone(),
+            project: view.project_file(),
+            store: ProjectStore::new(archive, self.guard.clone()),
+            source_dir: view.loaded.folder.path.clone(),
+            scans_root: scans.clone(),
+        };
+        if self.project_saver.send(job).is_ok() {
+            w.set_save_state("Saving…".into());
+        }
+    }
+
+    fn project_saved(&mut self, event: PathBuf, result: Result<(PathBuf, String), String>) {
+        let name = event.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let is_open = self.view.as_ref().is_some_and(|v| v.loaded.folder.path == event);
+        match result {
+            Ok((path, id)) => {
+                if is_open && let Some(view) = self.view.as_mut() {
+                    view.project.path = Some(path);
+                    view.project.id = Some(id);
+                }
+                if self.in_progress.insert(folder_key(&name)) {
+                    self.show_event_rows();
+                }
+                if is_open && let Some(w) = self.window.upgrade() {
+                    w.set_save_state("Saved".into());
+                }
+            }
+            Err(e) => {
+                tracing::warn!("could not save the project of {}: {e}", event.display());
+                if is_open && let Some(w) = self.window.upgrade() {
+                    w.set_save_state("Not saved".into());
+                }
+                self.add_notice(format!(
+                    "Changes to {name} could not be saved: {e} They are kept while RGScan stays open."
+                ));
+            }
+        }
+    }
+
+    fn command(&mut self, name: &str) {
+        let (base, all) = match name.strip_suffix("-all") {
+            Some(base) => (base, true),
+            None => (name, false),
+        };
+        let side = self.preview_side();
+        let rotate = move |turns: Option<i32>| {
+            move |a: &mut Arrangement, sel: &BTreeSet<usize>| {
+                let targets: BTreeSet<usize> =
+                    if all { (0..a.len()).collect() } else { sel.clone() };
+                match turns {
+                    Some(t) => a.rotate(&targets, side, t),
+                    None => a.reset_rotation(&targets, side),
+                }
+            }
+        };
+        match base {
+            "exclude" => self.edit(|a, sel| a.toggle_excluded(sel)),
+            "rotate-right" => self.edit(rotate(Some(1))),
+            "rotate-left" => self.edit(rotate(Some(-1))),
+            "rotate-180" => self.edit(rotate(Some(2))),
+            "rotate-reset" => self.edit(rotate(None)),
+            "undo" => self.edit(|a, _| a.undo()),
+            "redo" => self.edit(|a, _| a.redo()),
+            "preview" => {
+                if let Some(pos) = self.view.as_ref().and_then(|v| v.selection.current()) {
+                    self.open_preview(pos);
+                }
+            }
+            other => tracing::warn!("unknown command {other}"),
+        }
+    }
+
+    /// The side R rotates: the back while the preview shows it, otherwise the front.
+    fn preview_side(&self) -> Side {
+        match self.view.as_ref().and_then(|v| v.preview.as_ref()) {
+            Some(p) if p.role == ROLE_BACK => Side::Back,
+            _ => Side::Front,
+        }
+    }
+
+    /// Keys for the grid and the preview (SPECIFICATION §12.2). Returns true if used.
+    fn key(&mut self, text: &str, control: bool, shift: bool) -> bool {
+        let Some(view) = self.view.as_mut() else { return false };
+        let letter = text.to_lowercase();
+        // Both the grid and the preview.
+        match (letter.as_str(), control) {
+            ("z", true) if shift => {
+                self.command("redo");
+                return true;
+            }
+            ("z", true) => {
+                self.command("undo");
+                return true;
+            }
+            ("y", true) => {
+                self.command("redo");
+                return true;
+            }
+            ("r", true) => {
+                self.command("rotate-180");
+                return true;
+            }
+            ("r", false) => {
+                self.command(if shift { "rotate-left" } else { "rotate-right" });
+                return true;
+            }
+            _ => {}
+        }
+        if is_key(text, Key::Delete) {
+            self.command("exclude");
+            return true;
+        }
+        if view.preview.is_some() {
+            return self.preview_key(text, &letter);
+        }
+        let len = view.len();
+        let columns = view.columns;
+        let moved = |k: Key| is_key(text, k);
+        let mv = if moved(Key::LeftArrow) {
+            Some(Move::Left)
+        } else if moved(Key::RightArrow) {
+            Some(Move::Right)
+        } else if moved(Key::UpArrow) {
+            Some(Move::Up)
+        } else if moved(Key::DownArrow) {
+            Some(Move::Down)
+        } else if moved(Key::Home) {
+            Some(Move::First)
+        } else if moved(Key::End) {
+            Some(Move::Last)
+        } else {
+            None
+        };
+        if let Some(mv) = mv {
+            if control {
+                match mv {
+                    Move::Left => self.edit(|a, sel| a.nudge(sel, -1)),
+                    Move::Right => self.edit(|a, sel| a.nudge(sel, 1)),
+                    Move::First => self.edit(|a, sel| a.move_to(sel, 0)),
+                    Move::Last => self.edit(|a, sel| a.move_to(sel, len)),
+                    Move::Up | Move::Down => return false,
+                }
+            } else {
+                view.selection.move_current(mv, columns, len, shift);
+                self.refresh_grid();
+                self.scroll_to_current();
+            }
+            return true;
+        }
+        if control && letter == "a" {
+            view.selection.select_all(len);
+            self.refresh_grid();
+            return true;
+        }
+        if is_key(text, Key::Return) {
+            self.command("preview");
+            return true;
+        }
+        false
+    }
+
+    fn preview_key(&mut self, text: &str, letter: &str) -> bool {
+        if is_key(text, Key::Escape) || is_key(text, Key::Return) {
+            self.close_preview();
+        } else if is_key(text, Key::LeftArrow) || is_key(text, Key::UpArrow) {
+            self.preview_step(-1);
+        } else if is_key(text, Key::RightArrow) || is_key(text, Key::DownArrow) {
+            self.preview_step(1);
+        } else if letter == "b" {
+            self.preview_toggle(ROLE_BACK);
+        } else if letter == "e" {
+            self.preview_toggle(ROLE_ENHANCED);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// The preview's size limit in physical pixels: the window's size.
+    fn preview_max(&self) -> (u32, u32) {
+        self.window.upgrade().map_or((1920, 1080), |w| {
+            let s = w.window().size();
+            (s.width.max(400), s.height.max(300))
+        })
+    }
+
+    fn open_preview(&mut self, pos: usize) {
+        let Some(view) = self.view.as_mut() else { return };
+        if pos >= view.len() {
+            return;
+        }
+        let role = view.roles(pos).first().copied().unwrap_or(ROLE_FRONT);
+        view.preview = Some(Preview { pos, role });
+        view.selection.select_only(pos);
+        if let Some(w) = self.window.upgrade() {
+            w.set_preview_open(true);
+        }
+        self.refresh_grid();
+        self.request_previews();
+        self.show_preview();
+    }
+
+    fn close_preview(&mut self) {
+        if let Some(view) = self.view.as_mut() {
+            view.preview = None;
+        }
+        if let Some(w) = self.window.upgrade() {
+            w.set_preview_open(false);
+            w.set_preview_image(Image::default());
+        }
+        self.scroll_to_current();
+    }
+
+    fn preview_step(&mut self, delta: i32) {
+        let Some(view) = self.view.as_mut() else { return };
+        let Some(p) = view.preview.as_ref() else { return };
+        let pos = (p.pos as i64 + i64::from(delta)).clamp(0, view.len() as i64 - 1) as usize;
+        if pos != p.pos {
+            self.open_preview(pos);
+        }
+    }
+
+    /// B or E: show the back (or enhanced copy), or the front again.
+    fn preview_toggle(&mut self, role: u8) {
+        let Some(view) = self.view.as_mut() else { return };
+        let Some(p) = view.preview.as_ref() else { return };
+        let roles = view.roles(p.pos);
+        if !roles.contains(&role) {
+            return;
+        }
+        let next = if p.role == role {
+            roles.first().copied().filter(|r| *r != role).unwrap_or(ROLE_FRONT)
+        } else {
+            role
+        };
+        view.preview = Some(Preview { pos: p.pos, role: next });
+        self.request_previews();
+        self.show_preview();
+    }
+
+    fn request_previews(&self) {
+        let max = self.preview_max();
+        if let (Some(view), Some(workers)) = (&self.view, &self.workers) {
+            workers.set_previews(view.generation, view.preview_jobs(max));
+        }
+    }
+
+    fn show_preview(&self) {
+        let max = self.preview_max();
+        let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_ref()) else { return };
+        if view.preview.is_none() {
+            return;
+        }
+        let (image, caption, message) = view.preview_view(max);
+        w.set_preview_has_image(image.is_some());
+        w.set_preview_image(image.unwrap_or_default());
+        w.set_preview_caption(caption.into());
+        w.set_preview_message(message.into());
     }
 
     fn open_dialog(&mut self, first_run: bool) {
@@ -469,17 +1130,19 @@ impl App {
         self.validated = None;
         self.validation += 1;
         let generation = self.validation;
-        let (config, logs) = (self.dirs.config.clone(), self.dirs.logs.clone());
+        let (config, logs, cache) =
+            (self.dirs.config.clone(), self.dirs.logs.clone(), self.dirs.cache.clone());
         thread::spawn(move || {
-            let result = validate_roots(Path::new(&scans), Path::new(&archive), &[&config, &logs])
-                .map_err(|e| e.to_string())
-                .and_then(|roots| {
-                    if !exiftool.is_empty() && !Path::new(&exiftool).is_file() {
-                        Err(format!("The ExifTool file was not found: {exiftool}"))
-                    } else {
-                        Ok(roots)
-                    }
-                });
+            let result =
+                validate_roots(Path::new(&scans), Path::new(&archive), &[&config, &logs, &cache])
+                    .map_err(|e| e.to_string())
+                    .and_then(|roots| {
+                        if !exiftool.is_empty() && !Path::new(&exiftool).is_file() {
+                            Err(format!("The ExifTool file was not found: {exiftool}"))
+                        } else {
+                            Ok(roots)
+                        }
+                    });
             post(move |app| app.validation_done(generation, (scans, archive, exiftool), result));
         });
     }
@@ -632,6 +1295,35 @@ fn loose_scans_warning(loose_scans: usize) -> String {
     }
 }
 
+/// Up to five names, then how many more.
+fn some_names(names: &[String]) -> String {
+    let shown: Vec<&str> = names.iter().take(5).map(String::as_str).collect();
+    match names.len() {
+        n if n > 5 => format!("{} and {} more", shown.join(", "), n - 5),
+        _ => shown.join(", "),
+    }
+}
+
+/// What changed in an event's folder since its project was saved, if anything.
+fn reconciled_notice(event: &str, added: &[String], missing: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !added.is_empty() {
+        parts.push(format!(
+            "{} added at the end ({})",
+            plural(added.len(), "new photo was", "new photos were"),
+            some_names(added)
+        ));
+    }
+    if !missing.is_empty() {
+        parts.push(format!(
+            "{} missing ({}). Missing photos keep their place and settings, and come back when their files reappear",
+            plural(missing.len(), "photo is", "photos are"),
+            some_names(missing)
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("Since {event} was last saved: {}.", parts.join("; ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,5 +1336,22 @@ mod tests {
             loose_scans_warning(36),
             "36 scans are in the scans root, not in an event folder."
         );
+    }
+
+    #[test]
+    fn the_changed_folder_notice_lists_what_changed() {
+        let names = |n: usize| (1..=n).map(|i| format!("{i}.jpg")).collect::<Vec<_>>();
+        assert_eq!(reconciled_notice("E", &[], &[]), None);
+        assert_eq!(
+            reconciled_notice("E", &names(1), &[]).unwrap(),
+            "Since E was last saved: 1 new photo was added at the end (1.jpg)."
+        );
+        let both = reconciled_notice("E", &names(2), &names(7)).unwrap();
+        assert!(both.contains("2 new photos were added at the end (1.jpg, 2.jpg)"), "{both}");
+        assert!(
+            both.contains("7 photos are missing (1.jpg, 2.jpg, 3.jpg, 4.jpg, 5.jpg and 2 more)"),
+            "{both}"
+        );
+        assert!(both.contains("come back when their files reappear"), "{both}");
     }
 }

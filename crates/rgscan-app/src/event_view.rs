@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The open event as the window shows it (ROADMAP Phase 2): its arrangement (order,
+//! exclusions, rotations) and selection, the thumbnails near the view, the selected photo's
+//! details, and the large preview. Lives on the UI thread; the image work is done by
+//! [`crate::thumbnails::Workers`].
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+
+use image::RgbImage;
+use rgscan_core::arrangement::Arrangement;
+use rgscan_core::model::PhotoItem;
+use rgscan_core::project::{
+    CurrentItem, FingerprintEntry, PROJECT_SCHEMA_VERSION, Presence, ProjectFile, Reconciled,
+    Rotation, Source,
+};
+use rgscan_core::selection::Selection;
+use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
+
+use crate::event_loader::LoadedEvent;
+use crate::thumbnails::{PreviewJob, ThumbJob};
+use crate::{DetailRow, Tile};
+
+// Keep in step with GridMetrics in main.slint (logical pixels).
+pub const GRID_PADDING: f32 = 8.0;
+pub const PITCH_X: f32 = 144.0;
+pub const PITCH_Y: f32 = 172.0;
+const TILE_WIDTH: f32 = 136.0;
+
+/// How many screens of thumbnails above and below the view are kept in memory.
+const KEEP_SCREENS: usize = 2;
+/// Large previews kept in memory (the shown one and its neighbours).
+const PREVIEWS_KEPT: usize = 6;
+
+/// Which file of an item the preview shows.
+pub const ROLE_FRONT: u8 = 0;
+pub const ROLE_ENHANCED: u8 = 1;
+pub const ROLE_BACK: u8 = 2;
+
+/// The project file this event is saved in.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectLink {
+    /// None until the first save.
+    pub path: Option<PathBuf>,
+    pub id: Option<String>,
+    /// False if the file was made by a newer RGScan: shown, never changed.
+    pub can_update: bool,
+}
+
+struct Thumb {
+    rgb: RgbImage,
+    sharp: bool,
+    /// The slint image for each of RGScan's rotations, made when first needed.
+    images: [Option<Image>; 4],
+}
+
+fn to_image(rgb: &RgbImage) -> Image {
+    Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+    ))
+}
+
+impl Thumb {
+    fn image(&mut self, rotation: Rotation) -> Image {
+        let slot = &mut self.images[usize::from(rotation.quarter_turns())];
+        slot.get_or_insert_with(|| to_image(&crate::thumbnails::rotate(self.rgb.clone(), rotation)))
+            .clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreviewKey {
+    key: String,
+    role: u8,
+    rotation: Rotation,
+}
+
+pub struct Preview {
+    pub pos: usize,
+    pub role: u8,
+}
+
+pub struct EventView {
+    pub loaded: LoadedEvent,
+    pub arrangement: Arrangement,
+    pub selection: Selection,
+    pub project: ProjectLink,
+    /// Generation of the thumbnail and preview jobs for this event.
+    pub generation: u64,
+    thumbs: HashMap<String, Thumb>,
+    failed: HashSet<String>,
+    positions: HashMap<String, usize>,
+    /// Scroll offset, width and height of the grid's view, in logical pixels.
+    viewport: (f32, f32, f32),
+    pub columns: usize,
+    pub preview: Option<Preview>,
+    previews: Vec<(PreviewKey, Option<Image>, String)>,
+}
+
+/// The current items of a loaded event, for [`rgscan_core::project::reconcile`].
+pub fn current_items(loaded: &LoadedEvent) -> (Vec<CurrentItem>, HashSet<String>) {
+    let items: Vec<CurrentItem> = loaded
+        .items
+        .iter()
+        .map(|i| CurrentItem {
+            key: i.main_file().name.clone(),
+            files: i.files().map(|(_, f)| f.name.clone()).collect(),
+        })
+        .collect();
+    let present = items.iter().flat_map(|i| i.files.iter().cloned()).collect();
+    (items, present)
+}
+
+/// Columns that fit in a grid this wide.
+pub fn columns_for(width: f32) -> usize {
+    (((width - 2.0 * GRID_PADDING + (PITCH_X - TILE_WIDTH)) / PITCH_X).floor() as usize).max(1)
+}
+
+impl EventView {
+    pub fn new(
+        loaded: LoadedEvent,
+        reconciled: Reconciled,
+        project: ProjectLink,
+        generation: u64,
+    ) -> Self {
+        let arrangement = Arrangement::new(reconciled.entries);
+        let mut view = Self {
+            loaded,
+            arrangement,
+            selection: Selection::default(),
+            project,
+            generation,
+            thumbs: HashMap::new(),
+            failed: HashSet::new(),
+            positions: HashMap::new(),
+            viewport: (0.0, 0.0, 0.0),
+            columns: 1,
+            preview: None,
+            previews: Vec::new(),
+        };
+        view.positions = view.arrangement.positions();
+        if !view.arrangement.is_empty() {
+            view.selection.select_only(0);
+        }
+        view
+    }
+
+    pub fn len(&self) -> usize {
+        self.arrangement.len()
+    }
+
+    /// The photo item shown at `pos`, if its files are there.
+    pub fn item(&self, pos: usize) -> Option<&PhotoItem> {
+        match self.arrangement.get(pos)?.presence {
+            Presence::Present(i) => self.loaded.items.get(i),
+            _ => None,
+        }
+    }
+
+    pub fn key(&self, pos: usize) -> Option<&str> {
+        self.arrangement.get(pos).map(|e| e.record.file.as_str())
+    }
+
+    /// Call after the arrangement changed order: positions are looked up by key.
+    pub fn arrangement_changed(&mut self) {
+        self.positions = self.arrangement.positions();
+    }
+
+    pub fn position_of(&self, key: &str) -> Option<usize> {
+        self.positions.get(key).copied()
+    }
+
+    /// The project file to save now.
+    pub fn project_file(&self) -> ProjectFile {
+        let mut fingerprint: Vec<FingerprintEntry> = self
+            .loaded
+            .items
+            .iter()
+            .flat_map(|i| {
+                i.files().map(|(_, f)| FingerprintEntry { name: f.name.clone(), size: f.size })
+            })
+            .collect();
+        fingerprint.sort_by(|a, b| a.name.cmp(&b.name));
+        ProjectFile {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            id: self.project.id.clone().unwrap_or_default(),
+            source: Source { folder: self.loaded.folder.name.clone() },
+            fingerprint,
+            items: self.arrangement.records(),
+        }
+    }
+
+    /// Records where the grid's view is. Returns true if the number of columns changed.
+    pub fn set_viewport(&mut self, offset: f32, width: f32, height: f32) -> bool {
+        self.viewport = (offset.max(0.0), width, height);
+        let columns = columns_for(width);
+        let changed = columns != self.columns;
+        self.columns = columns;
+        // Let thumbnails far from the view go (they stay in the disk cache).
+        let keep = self.keep_range();
+        let positions = &self.positions;
+        self.thumbs.retain(|k, _| positions.get(k).is_some_and(|p| keep.contains(p)));
+        changed
+    }
+
+    /// The positions of the tiles on screen, plus one row above and below.
+    pub fn visible_range(&self) -> Range<usize> {
+        let (offset, _, height) = self.viewport;
+        let cols = self.columns.max(1);
+        let first_row = ((offset - GRID_PADDING) / PITCH_Y).floor().max(0.0) as usize;
+        let last_row = ((offset + height) / PITCH_Y).ceil().max(0.0) as usize;
+        let start = first_row.saturating_sub(1) * cols;
+        let end = ((last_row + 2) * cols).min(self.len());
+        start.min(end)..end
+    }
+
+    fn keep_range(&self) -> Range<usize> {
+        let r = self.visible_range();
+        let screen = (r.end - r.start).max(self.columns);
+        r.start.saturating_sub(KEEP_SCREENS * screen)
+            ..(r.end + KEEP_SCREENS * screen).min(self.len())
+    }
+
+    /// The grid offset that brings `pos` into view, if it is not in view.
+    pub fn scroll_for(&self, pos: usize) -> Option<f32> {
+        let (offset, _, height) = self.viewport;
+        let row = (pos / self.columns.max(1)) as f32;
+        let top = GRID_PADDING + row * PITCH_Y;
+        let bottom = top + PITCH_Y;
+        if top < offset {
+            Some((top - GRID_PADDING).max(0.0))
+        } else if bottom > offset + height && height > 0.0 {
+            Some(bottom - height + GRID_PADDING)
+        } else {
+            None
+        }
+    }
+
+    /// Thumbnails to make: the visible ones first, then the rest of the event in order, so
+    /// the cache is filled while the user looks.
+    pub fn thumb_jobs(&self) -> Vec<ThumbJob> {
+        let visible = self.visible_range();
+        let order = visible.clone().chain((0..self.len()).filter(|p| !visible.contains(p)));
+        order
+            .filter_map(|pos| {
+                let item = self.item(pos)?;
+                let key = self.key(pos)?;
+                if self.failed.contains(key) || self.thumbs.get(key).is_some_and(|t| t.sharp) {
+                    return None;
+                }
+                let name = &item.main_file().name;
+                Some(ThumbJob {
+                    key: key.to_string(),
+                    path: self.loaded.folder.path.join(name),
+                    orientation: self.loaded.metadata_of(name).and_then(|m| m.orientation),
+                })
+            })
+            .collect()
+    }
+
+    /// A thumbnail arrived. Returns true if it is near the view (the tiles should be updated).
+    pub fn thumb_done(
+        &mut self,
+        key: String,
+        image: Result<RgbImage, String>,
+        sharp: bool,
+    ) -> bool {
+        let Some(pos) = self.position_of(&key) else { return false };
+        match image {
+            Err(_) => {
+                self.failed.insert(key);
+            }
+            Ok(rgb) => {
+                if !self.keep_range().contains(&pos) {
+                    return false;
+                }
+                if !sharp && self.thumbs.get(&key).is_some_and(|t| t.sharp) {
+                    return false;
+                }
+                self.thumbs.insert(key, Thumb { rgb, sharp, images: Default::default() });
+            }
+        }
+        self.visible_range().contains(&pos)
+    }
+
+    pub fn tiles(&mut self) -> Vec<Tile> {
+        let numbers = self.arrangement.sequence_numbers();
+        let range = self.visible_range();
+        let mut tiles = Vec::with_capacity(range.len());
+        for pos in range {
+            let Some(entry) = self.arrangement.get(pos) else { continue };
+            let record = entry.record.clone();
+            let missing = entry.presence == Presence::Missing;
+            let item = self.item(pos);
+            let back = item.is_some_and(|i| i.back.is_some() && i.front.is_some());
+            let warning = item.is_some_and(|i| !i.warnings.is_empty());
+            let failed = self.failed.contains(&record.file);
+            let thumb = self.thumbs.get_mut(&record.file);
+            let (thumb, has_thumb, blurry) = match thumb {
+                Some(t) => (t.image(record.rotate), true, !t.sharp),
+                None => (Image::default(), false, false),
+            };
+            tiles.push(Tile {
+                index: pos as i32,
+                thumb,
+                has_thumb,
+                blurry,
+                label: numbers[pos].map(|n| format!("{n:04}")).unwrap_or_default().into(),
+                excluded: record.excluded,
+                missing,
+                failed,
+                selected: self.selection.contains(pos),
+                current: self.selection.current() == Some(pos),
+                back,
+                rotation: rotation_badge(record.rotate).into(),
+                warning,
+            });
+        }
+        tiles
+    }
+
+    /// The selection line above the grid.
+    pub fn selection_text(&self) -> String {
+        match self.selection.len() {
+            0 => String::new(),
+            1 => "1 selected".into(),
+            n => format!("{n} selected"),
+        }
+    }
+
+    /// "Restore" if every selected item is excluded, else "Exclude".
+    pub fn exclude_label(&self) -> &'static str {
+        let sel = self.selection.selected();
+        if !sel.is_empty()
+            && sel.iter().all(|&p| self.arrangement.get(p).is_some_and(|e| e.record.excluded))
+        {
+            "Restore"
+        } else {
+            "Exclude"
+        }
+    }
+
+    /// The details panel: a title and lines for the current item.
+    pub fn details(&self) -> (String, Vec<DetailRow>) {
+        let row = |label: &str, value: String, warning: bool| DetailRow {
+            label: label.into(),
+            value: value.into(),
+            warning,
+        };
+        let Some(pos) = self.selection.current() else {
+            return ("Nothing selected".into(), Vec::new());
+        };
+        let Some(entry) = self.arrangement.get(pos) else { return (String::new(), Vec::new()) };
+        let numbers = self.arrangement.sequence_numbers();
+        let title = match (self.selection.len(), numbers[pos]) {
+            (n, _) if n > 1 => format!("{n} photos selected; this one is at position {}", pos + 1),
+            (_, Some(n)) => format!("Photo {n:04}"),
+            (_, None) => "Excluded photo".into(),
+        };
+        let mut rows = Vec::new();
+        if entry.presence == Presence::Missing {
+            rows.push(row(
+                "",
+                format!(
+                    "{} is missing from the folder. The photo keeps its place and settings, and comes back when the file reappears.",
+                    entry.record.file
+                ),
+                true,
+            ));
+        }
+        if let Some(item) = self.item(pos) {
+            for (label, file) in
+                [("Front", &item.front), ("Enhanced copy", &item.enhanced), ("Back", &item.back)]
+            {
+                if let Some(f) = file {
+                    rows.push(row(label, f.name.clone(), false));
+                }
+            }
+            let main = self.loaded.metadata_of(&item.main_file().name);
+            let date = main.and_then(|m| m.existing_date());
+            rows.push(row(
+                "Existing date",
+                date.map(|d| d.to_string()).unwrap_or_else(|| "none".into()),
+                false,
+            ));
+            if let Some(o) = main.and_then(|m| m.orientation_label()) {
+                rows.push(row("Orientation in the file", o.to_string(), false));
+            }
+            for w in &item.warnings {
+                rows.push(row("Warning", w.to_string(), true));
+            }
+            if item.main_file().name.to_ascii_lowercase().ends_with(".png")
+                && !entry.record.rotate.is_none()
+            {
+                rows.push(row(
+                    "Warning",
+                    "Some viewers ignore the rotation of PNG files.".into(),
+                    true,
+                ));
+            }
+        }
+        if !entry.record.rotate.is_none() {
+            rows.push(row("Rotation", entry.record.rotate.to_string(), false));
+        }
+        if !entry.record.rotate_back.is_none() {
+            rows.push(row("Back rotation", entry.record.rotate_back.to_string(), false));
+        }
+        if entry.record.excluded {
+            rows.push(row(
+                "",
+                "Excluded: it gets no number and will not be archived.".into(),
+                false,
+            ));
+        }
+        (title, rows)
+    }
+
+    /// The roles the item at `pos` has, front first.
+    pub fn roles(&self, pos: usize) -> Vec<u8> {
+        let Some(item) = self.item(pos) else { return Vec::new() };
+        [(ROLE_FRONT, &item.front), (ROLE_ENHANCED, &item.enhanced), (ROLE_BACK, &item.back)]
+            .into_iter()
+            .filter_map(|(r, f)| f.as_ref().map(|_| r))
+            .collect()
+    }
+
+    fn preview_job(&self, pos: usize, role: u8, max: (u32, u32)) -> Option<PreviewJob> {
+        let item = self.item(pos)?;
+        let entry = self.arrangement.get(pos)?;
+        let file = match role {
+            ROLE_FRONT => item.front.as_ref(),
+            ROLE_ENHANCED => item.enhanced.as_ref(),
+            _ => item.back.as_ref(),
+        }?;
+        Some(PreviewJob {
+            key: entry.record.file.clone(),
+            role,
+            path: self.loaded.folder.path.join(&file.name),
+            orientation: self.loaded.metadata_of(&file.name).and_then(|m| m.orientation),
+            rotation: if role == ROLE_BACK {
+                entry.record.rotate_back
+            } else {
+                entry.record.rotate
+            },
+            max_width: max.0,
+            max_height: max.1,
+        })
+    }
+
+    fn preview_key(job: &PreviewJob) -> PreviewKey {
+        PreviewKey { key: job.key.clone(), role: job.role, rotation: job.rotation }
+    }
+
+    /// Jobs for the shown preview and its neighbours that are not in memory yet.
+    pub fn preview_jobs(&self, max: (u32, u32)) -> Vec<PreviewJob> {
+        let Some(p) = &self.preview else { return Vec::new() };
+        let mut jobs: Vec<PreviewJob> = self.preview_job(p.pos, p.role, max).into_iter().collect();
+        for pos in [p.pos + 1, p.pos.wrapping_sub(1)] {
+            if let Some(first) = self.roles(pos).first()
+                && let Some(job) = self.preview_job(pos, *first, max)
+            {
+                jobs.push(job);
+            }
+        }
+        jobs.retain(|j| !self.previews.iter().any(|(k, ..)| *k == Self::preview_key(j)));
+        jobs
+    }
+
+    pub fn preview_done(&mut self, job: &PreviewJob, image: Result<RgbImage, String>) {
+        let (image, message) = match image {
+            Ok(rgb) => (Some(to_image(&rgb)), String::new()),
+            Err(e) => (None, format!("This file cannot be shown: {e}")),
+        };
+        let key = Self::preview_key(job);
+        self.previews.retain(|(k, ..)| *k != key);
+        self.previews.push((key, image, message));
+        if self.previews.len() > PREVIEWS_KEPT {
+            self.previews.remove(0);
+        }
+    }
+
+    /// What the preview shows now: the image (if ready), a caption and a message.
+    pub fn preview_view(&self, max: (u32, u32)) -> (Option<Image>, String, String) {
+        let Some(p) = &self.preview else { return (None, String::new(), String::new()) };
+        let numbers = self.arrangement.sequence_numbers();
+        let label = numbers
+            .get(p.pos)
+            .copied()
+            .flatten()
+            .map_or_else(|| "Excluded".to_string(), |n| format!("{n:04}"));
+        let Some(job) = self.preview_job(p.pos, p.role, max) else {
+            let file = self.key(p.pos).unwrap_or_default();
+            return (
+                None,
+                format!("{label} · {file}"),
+                format!("{file} is missing from the folder."),
+            );
+        };
+        let role = match p.role {
+            ROLE_FRONT => "front",
+            ROLE_ENHANCED => "enhanced copy",
+            _ => "back",
+        };
+        let roles = self.roles(p.pos);
+        let mut keys = Vec::new();
+        if roles.contains(&ROLE_BACK) {
+            keys.push(if p.role == ROLE_BACK { "B front" } else { "B back" });
+        }
+        if roles.contains(&ROLE_ENHANCED) {
+            keys.push(if p.role == ROLE_ENHANCED { "E original" } else { "E enhanced" });
+        }
+        keys.push("← → photos · R rotate · Esc close");
+        let name =
+            job.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let caption = format!("{label} · {role} · {name}    {}", keys.join(" · "));
+        match self.previews.iter().find(|(k, ..)| *k == Self::preview_key(&job)) {
+            Some((_, image, message)) => (image.clone(), caption, message.clone()),
+            None => (None, caption, "Loading…".into()),
+        }
+    }
+}
+
+fn rotation_badge(r: Rotation) -> &'static str {
+    match r.quarter_turns() {
+        1 => "90° R",
+        2 => "180°",
+        3 => "90° L",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_fit_the_width() {
+        assert_eq!(columns_for(0.0), 1);
+        assert_eq!(columns_for(2.0 * GRID_PADDING + TILE_WIDTH), 1);
+        assert_eq!(columns_for(2.0 * GRID_PADDING + PITCH_X + TILE_WIDTH), 2);
+        assert_eq!(columns_for(2.0 * GRID_PADDING + PITCH_X + TILE_WIDTH - 1.0), 1);
+    }
+}
