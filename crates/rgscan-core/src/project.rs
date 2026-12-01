@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The project file of one event (SPECIFICATION §13), and matching it against the event's scan
+//! folder as it is now.
+//!
+//! A project file records the event's source folder, a fingerprint of that folder (file names
+//! and sizes), and the photo items in order with their exclusions and rotations. Items are
+//! known by their main file's name (the front, or the enhanced copy or back if there is no
+//! front).
+//!
+//! Items are never dropped because their files are missing (the maintainer's decision,
+//! 2026-12-01). A missing item keeps its place, exclusion and rotation, and comes back as it
+//! was when its files reappear (an external drive reconnected, a folder renamed back).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Version of the project file layout. A file with a higher version was made by a newer RGScan;
+/// it is shown but never changed.
+pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+
+/// The file name ending of project files.
+pub const PROJECT_EXTENSION: &str = ".rgscan.json";
+
+/// A rotation applied by RGScan on top of the file's own orientation, in quarter turns
+/// clockwise (0 to 3). Written to the project file as degrees (0, 90, 180 or 270).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Rotation(u8);
+
+impl Rotation {
+    pub const NONE: Rotation = Rotation(0);
+
+    pub fn from_quarter_turns(turns: i32) -> Self {
+        Rotation(turns.rem_euclid(4) as u8)
+    }
+
+    pub fn quarter_turns(self) -> u8 {
+        self.0
+    }
+
+    pub fn degrees(self) -> u16 {
+        u16::from(self.0) * 90
+    }
+
+    /// This rotation turned further by `turns` quarter turns clockwise (negative: anticlockwise).
+    pub fn turned(self, turns: i32) -> Self {
+        Rotation::from_quarter_turns(i32::from(self.0) + turns)
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl fmt::Display for Rotation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            0 => "none",
+            1 => "90° right",
+            2 => "180°",
+            _ => "90° left",
+        })
+    }
+}
+
+impl Serialize for Rotation {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u16(self.degrees())
+    }
+}
+
+impl<'de> Deserialize<'de> for Rotation {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match u16::deserialize(d)? {
+            0 => Ok(Rotation(0)),
+            90 => Ok(Rotation(1)),
+            180 => Ok(Rotation(2)),
+            270 => Ok(Rotation(3)),
+            other => Err(serde::de::Error::custom(format!(
+                "rotation must be 0, 90, 180 or 270, not {other}"
+            ))),
+        }
+    }
+}
+
+/// One photo item's choices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemRecord {
+    /// The item's main file name, such as `FastFoto_0001.jpg`.
+    pub file: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub excluded: bool,
+    /// Rotation of the front and its enhanced copy.
+    #[serde(default, skip_serializing_if = "Rotation::is_none")]
+    pub rotate: Rotation,
+    /// Rotation of the back.
+    #[serde(default, skip_serializing_if = "Rotation::is_none")]
+    pub rotate_back: Rotation,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl ItemRecord {
+    pub fn new(file: impl Into<String>) -> Self {
+        Self {
+            file: file.into(),
+            excluded: false,
+            rotate: Rotation::NONE,
+            rotate_back: Rotation::NONE,
+        }
+    }
+}
+
+/// Where the event's scans are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// The scan folder, relative to the scans root, with `/` between folders. Relative, so the
+    /// project still matches when the drive letter changes.
+    pub folder: String,
+}
+
+/// One scan file as it was when the project was last saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FingerprintEntry {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub schema_version: u32,
+    /// The project's own name, also its file name without `.rgscan.json`.
+    pub id: String,
+    pub source: Source,
+    /// The scan files when the project was last saved (names and sizes).
+    #[serde(default)]
+    pub fingerprint: Vec<FingerprintEntry>,
+    /// The photo items in order. Missing items are kept.
+    #[serde(default)]
+    pub items: Vec<ItemRecord>,
+}
+
+impl ProjectFile {
+    /// True if this RGScan may change the file (it was not made by a newer version).
+    pub fn can_update(&self) -> bool {
+        self.schema_version <= PROJECT_SCHEMA_VERSION
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut text = serde_json::to_string_pretty(self).expect("a project always serialises");
+        text.push('\n');
+        text
+    }
+
+    pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// A project id for a scan folder: its name made safe as a file name, plus a random suffix so
+/// that two folders with similar names never share a file.
+pub fn project_id(folder_name: &str, random: u32) -> String {
+    let mut safe: String = folder_name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' })
+        .take(60)
+        .collect();
+    safe = safe.trim_matches([' ', '.', '_']).to_string();
+    if safe.is_empty() {
+        safe = "event".into();
+    }
+    format!("{safe}-{random:08x}")
+}
+
+/// One photo item of the folder as it is now: its main file name, then all its file names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentItem {
+    pub key: String,
+    pub files: Vec<String>,
+}
+
+/// Whether an entry's files are there now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// An item of the folder now; the index is into the current items.
+    Present(usize),
+    /// Its main file is not in the folder. Kept, with its place and choices.
+    Missing,
+    /// Its file is in the folder but is no longer an item's main file (for example after
+    /// grouping was turned on, a `_b` file joined its front). Kept but not shown, so it comes
+    /// back if grouping is turned off again.
+    Hidden,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub record: ItemRecord,
+    pub presence: Presence,
+}
+
+/// What matching a saved project against the folder found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Reconciled {
+    /// In the saved order, with new items at the end in the folder's order.
+    pub entries: Vec<Entry>,
+    /// Items not in the saved project, added at the end.
+    pub added: Vec<String>,
+    /// Saved items whose files are not in the folder now.
+    pub missing: Vec<String>,
+}
+
+/// Matches the saved items against the folder's current items.
+///
+/// `present` holds the names of all scan files in the folder now. A saved item matches the
+/// current item with the same main file name; failing that, a current item that contains its
+/// file (an orphan back whose front has appeared). A saved item whose file is not in `present`
+/// is missing; one whose file is there but belongs to another item is hidden.
+pub fn reconcile(
+    saved: &[ItemRecord],
+    current: &[CurrentItem],
+    present: &HashSet<String>,
+) -> Reconciled {
+    let by_key: HashMap<&str, usize> =
+        current.iter().enumerate().map(|(i, c)| (c.key.as_str(), i)).collect();
+    let by_file: HashMap<&str, usize> = current
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| c.files.iter().map(move |f| (f.as_str(), i)))
+        .collect();
+    let mut used = vec![false; current.len()];
+    let mut out = Reconciled::default();
+
+    // Exact matches first, so an item that kept its name is never taken by another.
+    let mut matched: Vec<Option<usize>> = saved
+        .iter()
+        .map(|r| {
+            let i = *by_key.get(r.file.as_str())?;
+            (!std::mem::replace(&mut used[i], true)).then_some(i)
+        })
+        .collect();
+    for (r, m) in saved.iter().zip(matched.iter_mut()) {
+        if m.is_none()
+            && let Some(&i) = by_file.get(r.file.as_str())
+            && !used[i]
+        {
+            used[i] = true;
+            *m = Some(i);
+        }
+    }
+
+    for (record, m) in saved.iter().zip(matched) {
+        let mut record = record.clone();
+        let presence = match m {
+            Some(i) => {
+                record.file = current[i].key.clone();
+                Presence::Present(i)
+            }
+            None if present.contains(&record.file) => Presence::Hidden,
+            None => {
+                out.missing.push(record.file.clone());
+                Presence::Missing
+            }
+        };
+        out.entries.push(Entry { record, presence });
+    }
+    for (i, c) in current.iter().enumerate() {
+        if !used[i] {
+            out.added.push(c.key.clone());
+            out.entries.push(Entry {
+                record: ItemRecord::new(c.key.clone()),
+                presence: Presence::Present(i),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(key: &str, others: &[&str]) -> CurrentItem {
+        let mut files = vec![key.to_string()];
+        files.extend(others.iter().map(|s| s.to_string()));
+        CurrentItem { key: key.into(), files }
+    }
+
+    fn present(items: &[CurrentItem]) -> HashSet<String> {
+        items.iter().flat_map(|i| i.files.iter().cloned()).collect()
+    }
+
+    fn rec(file: &str, excluded: bool, rotate: i32) -> ItemRecord {
+        ItemRecord {
+            file: file.into(),
+            excluded,
+            rotate: Rotation::from_quarter_turns(rotate),
+            rotate_back: Rotation::NONE,
+        }
+    }
+
+    fn files(r: &Reconciled) -> Vec<(&str, Presence)> {
+        r.entries.iter().map(|e| (e.record.file.as_str(), e.presence)).collect()
+    }
+
+    #[test]
+    fn rotation_turns_and_round_trips_as_degrees() {
+        assert_eq!(Rotation::NONE.turned(-1).degrees(), 270);
+        assert_eq!(Rotation::from_quarter_turns(5).degrees(), 90);
+        assert_eq!(Rotation::from_quarter_turns(2).turned(2), Rotation::NONE);
+        assert_eq!(Rotation::from_quarter_turns(1).to_string(), "90° right");
+        let r: ItemRecord =
+            serde_json::from_str(r#"{"file":"a.jpg","rotate":270,"rotate_back":180}"#).unwrap();
+        assert_eq!(r.rotate.quarter_turns(), 3);
+        assert_eq!(r.rotate_back.quarter_turns(), 2);
+        assert!(serde_json::from_str::<ItemRecord>(r#"{"file":"a.jpg","rotate":45}"#).is_err());
+        // Defaults are left out of the file.
+        assert_eq!(
+            serde_json::to_string(&ItemRecord::new("a.jpg")).unwrap(),
+            r#"{"file":"a.jpg"}"#
+        );
+    }
+
+    #[test]
+    fn project_file_round_trip_and_newer_versions() {
+        let p = ProjectFile {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            id: "2009-06 Queensland Holiday-0000abcd".into(),
+            source: Source { folder: "2009-06 Queensland Holiday".into() },
+            fingerprint: vec![FingerprintEntry { name: "FastFoto_0001.jpg".into(), size: 10 }],
+            items: vec![rec("FastFoto_0002.jpg", true, 1), rec("FastFoto_0001.jpg", false, 0)],
+        };
+        let back = ProjectFile::from_json(p.to_json().as_bytes()).unwrap();
+        assert_eq!(back, p);
+        assert!(back.can_update());
+        let newer = p.to_json().replace("\"schema_version\": 1", "\"schema_version\": 2");
+        assert!(!ProjectFile::from_json(newer.as_bytes()).unwrap().can_update());
+        assert!(ProjectFile::from_json(b"{ not json").is_err());
+    }
+
+    #[test]
+    fn project_ids_are_safe_file_names() {
+        assert_eq!(
+            project_id("2009-06 Queensland Holiday", 0xabc),
+            "2009-06 Queensland Holiday-00000abc"
+        );
+        assert_eq!(project_id("Grandma's 80th", 1), "Grandma_s 80th-00000001");
+        assert_eq!(project_id("2003-01 Été à Nouméa", 2), "2003-01 Été à Nouméa-00000002");
+        assert_eq!(project_id("...", 3), "event-00000003");
+        assert_eq!(project_id(&"x".repeat(100), 4).len(), 60 + 9);
+    }
+
+    #[test]
+    fn a_new_project_takes_the_folder_order() {
+        let current = [item("1.jpg", &["1_b.jpg"]), item("2.jpg", &[])];
+        let r = reconcile(&[], &current, &present(&current));
+        assert_eq!(files(&r), [("1.jpg", Presence::Present(0)), ("2.jpg", Presence::Present(1))]);
+        assert_eq!(r.added, ["1.jpg", "2.jpg"]);
+        assert!(r.missing.is_empty());
+    }
+
+    #[test]
+    fn saved_order_and_choices_are_kept_and_new_items_go_last() {
+        let current =
+            [item("1.jpg", &[]), item("2.jpg", &[]), item("3.jpg", &[]), item("4.jpg", &[])];
+        let saved = [rec("3.jpg", false, 1), rec("1.jpg", true, 0), rec("2.jpg", false, 2)];
+        let r = reconcile(&saved, &current, &present(&current));
+        assert_eq!(
+            files(&r),
+            [
+                ("3.jpg", Presence::Present(2)),
+                ("1.jpg", Presence::Present(0)),
+                ("2.jpg", Presence::Present(1)),
+                ("4.jpg", Presence::Present(3)),
+            ]
+        );
+        assert!(r.entries[1].record.excluded);
+        assert_eq!(r.entries[0].record.rotate.degrees(), 90);
+        assert_eq!(r.added, ["4.jpg"]);
+    }
+
+    /// Never dropped: a missing item keeps its place and choices, and comes back as it was
+    /// when its files reappear.
+    #[test]
+    fn missing_items_are_kept_and_restored() {
+        let saved = [rec("1.jpg", false, 0), rec("2.jpg", true, 3), rec("3.jpg", false, 0)];
+        let without_2 = [item("1.jpg", &[]), item("3.jpg", &[])];
+        let r = reconcile(&saved, &without_2, &present(&without_2));
+        assert_eq!(
+            files(&r),
+            [
+                ("1.jpg", Presence::Present(0)),
+                ("2.jpg", Presence::Missing),
+                ("3.jpg", Presence::Present(1)),
+            ]
+        );
+        assert_eq!(r.missing, ["2.jpg"]);
+        assert!(r.added.is_empty());
+        assert!(r.entries[1].record.excluded);
+        assert_eq!(r.entries[1].record.rotate.degrees(), 270);
+
+        // Saved again while missing, then the file comes back.
+        let saved_again: Vec<ItemRecord> = r.entries.iter().map(|e| e.record.clone()).collect();
+        assert_eq!(saved_again, saved);
+        let all = [item("1.jpg", &[]), item("2.jpg", &[]), item("3.jpg", &[])];
+        let back = reconcile(&saved_again, &all, &present(&all));
+        assert_eq!(
+            back.entries.iter().map(|e| &e.record).collect::<Vec<_>>(),
+            saved.iter().collect::<Vec<_>>()
+        );
+        assert!(back.missing.is_empty() && back.added.is_empty());
+    }
+
+    #[test]
+    fn every_item_missing_still_keeps_them_all() {
+        let saved = [rec("1.jpg", false, 0), rec("2.jpg", true, 0)];
+        let r = reconcile(&saved, &[], &HashSet::new());
+        assert_eq!(r.missing, ["1.jpg", "2.jpg"]);
+        assert_eq!(r.entries.len(), 2);
+    }
+
+    #[test]
+    fn an_orphan_back_keeps_its_place_when_its_front_appears() {
+        let saved = [rec("1.jpg", false, 0), rec("2_b.jpg", false, 1), rec("3.jpg", false, 0)];
+        let current = [item("1.jpg", &[]), item("2.jpg", &["2_b.jpg"]), item("3.jpg", &[])];
+        let r = reconcile(&saved, &current, &present(&current));
+        assert_eq!(
+            files(&r),
+            [
+                ("1.jpg", Presence::Present(0)),
+                ("2.jpg", Presence::Present(1)),
+                ("3.jpg", Presence::Present(2)),
+            ]
+        );
+        assert_eq!(r.entries[1].record.rotate.degrees(), 90);
+        assert!(r.added.is_empty() && r.missing.is_empty());
+    }
+
+    #[test]
+    fn items_merged_by_grouping_are_hidden_not_dropped() {
+        // Saved with grouping off: the back was its own item.
+        let saved = [rec("1.jpg", false, 0), rec("1_b.jpg", true, 0)];
+        let grouped = [item("1.jpg", &["1_b.jpg"])];
+        let r = reconcile(&saved, &grouped, &present(&grouped));
+        assert_eq!(files(&r), [("1.jpg", Presence::Present(0)), ("1_b.jpg", Presence::Hidden)]);
+        assert!(r.missing.is_empty());
+        // Grouping off again: it is back, still excluded.
+        let saved: Vec<ItemRecord> = r.entries.iter().map(|e| e.record.clone()).collect();
+        let ungrouped = [item("1.jpg", &[]), item("1_b.jpg", &[])];
+        let r = reconcile(&saved, &ungrouped, &present(&ungrouped));
+        assert_eq!(files(&r), [("1.jpg", Presence::Present(0)), ("1_b.jpg", Presence::Present(1))]);
+        assert!(r.entries[1].record.excluded);
+    }
+}

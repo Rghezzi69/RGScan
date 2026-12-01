@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! RGScan's own folders (SPECIFICATION §13).
 //!
-//! | | Settings | Application log |
-//! |---|---|---|
-//! | Windows | `%APPDATA%\RGScan` | `%LOCALAPPDATA%\RGScan\logs` |
-//! | macOS | `~/Library/Application Support/RGScan` | `~/Library/Application Support/RGScan/logs` |
-//! | Linux | `~/.config/RGScan` | `~/.local/share/RGScan/logs` |
+//! | | Settings | Application log | Cache (thumbnails) |
+//! |---|---|---|---|
+//! | Windows | `%APPDATA%\RGScan` | `%LOCALAPPDATA%\RGScan\logs` | `%LOCALAPPDATA%\RGScan\cache` |
+//! | macOS | `~/Library/Application Support/RGScan` | `~/Library/Application Support/RGScan/logs` | `~/Library/Caches/RGScan/cache` |
+//! | Linux | `~/.config/RGScan` | `~/.local/share/RGScan/logs` | `~/.cache/RGScan/cache` |
 //!
 //! For development and testing only, the environment variable [`CONFIG_DIR_VAR`]
-//! (`RGSCAN_CONFIG_DIR`) puts both in one folder instead: `<dir>\config` and `<dir>\logs`. This
-//! keeps a test run away from the real settings.
+//! (`RGSCAN_CONFIG_DIR`) puts all three in one folder instead: `<dir>\config`, `<dir>\logs`
+//! and `<dir>\cache`. This keeps a test run away from the real settings.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,8 @@ pub struct AppDirs {
     pub config: PathBuf,
     /// Holds the application log files.
     pub logs: PathBuf,
+    /// Holds caches that can be rebuilt at any time (thumbnails).
+    pub cache: PathBuf,
     /// The folder given by `RGSCAN_CONFIG_DIR`, if that is where these are.
     pub overridden_by: Option<PathBuf>,
 }
@@ -53,6 +55,7 @@ impl AppDirs {
         Some(Self {
             config: base.config_dir().join("RGScan"),
             logs: base.data_local_dir().join("RGScan").join("logs"),
+            cache: base.cache_dir().join("RGScan").join("cache"),
             overridden_by: None,
         })
     }
@@ -60,7 +63,12 @@ impl AppDirs {
     /// Folders under one directory.
     pub fn under(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
-        Self { config: dir.join("config"), logs: dir.join("logs"), overridden_by: None }
+        Self {
+            config: dir.join("config"),
+            logs: dir.join("logs"),
+            cache: dir.join("cache"),
+            overridden_by: None,
+        }
     }
 }
 
@@ -74,6 +82,7 @@ mod tests {
         let dirs = AppDirs::choose(Some(dir.path().as_os_str().to_owned())).unwrap();
         assert_eq!(dirs.config, dir.path().join("config"));
         assert_eq!(dirs.logs, dir.path().join("logs"));
+        assert_eq!(dirs.cache, dir.path().join("cache"));
         assert_eq!(dirs.overridden_by.as_deref(), Some(dir.path()));
         // Nothing is created just by choosing.
         assert!(!dirs.config.exists());
