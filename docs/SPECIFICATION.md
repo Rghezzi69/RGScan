@@ -113,6 +113,8 @@ A library setting decides this:
 
 The back, if present, is always archived as `…0001_back.jpg`.
 
+An enhanced copy with no original is never dropped. Under **Enhanced if present, otherwise original** it is the main photo and gets the plain name (`…0001.jpg`); under **Both** and **Original only** it is archived as `…0001_enhanced.jpg` (the maintainer's decision, 2026-12-03).
+
 ## 6. Event folder name parsing
 
 When an event is opened, RGScan suggests an event name and date from the folder name. The user can edit both. Recognised patterns (separators: space, `_` or `-` after the date):
@@ -138,13 +140,18 @@ FastFoto's own subject/date subfolder naming should be added to the parser once 
 | Default time | 12:00:00. Noon keeps the calendar date safe if any software applies a time-zone shift. Changeable in Settings. |
 | Interval | 1 s, 10 s, 30 s, 1 min (default), 5 min or custom (whole seconds, 1 s – 24 h) |
 
+Dates are typed as `2009-06-14`, `2009-06` or `2009`, checked as they are typed, and must match the precision. Unpadded input such as `2009-6-14` is accepted and normalised. Times are typed as `14:30` or `14:30:15` (24-hour). Years from 1800 to 2199 are accepted (the maintainer's decision, 2026-12-02).
+
 ### 7.2 Calculation
 
 - The first included photo item gets the start date and time. Each later included item gets the previous time plus the interval.
 - Excluded items get no date and no sequence number.
 - **Anchors** (Day and Exact precision only): any item can be given its own date (and optionally a time). Counting restarts from each anchor. Typical use: "first photo from day 3 of the holiday was 16 June".
+- An anchor with a date but no time: if counting has already reached that day, it carries on; if counting is still on an earlier day, the photo gets the anchor's date at the default time; if counting is already past that day, it is an error (the maintainer's decision, 2026-12-03).
+- If the precision is changed to Month, Year or Unknown, anchors are kept but not used, and are shown greyed out with a warning (the maintainer's decision, 2026-12-02).
 - If an anchor is earlier than the time the counting has already reached, that is an error, and export is blocked until it is fixed.
-- Month and Year placeholders (EXIF needs a full date): Month → 1st of the month at the default time; Year → 1 January at the default time. Counting continues from there.
+- Month and Year placeholders (EXIF needs a full date): Month → 1st of the month at the default time; Year → 1 January at the default time. Counting continues from there. If counting runs past the month or year, that is an error (choose a shorter interval). At Day precision, counting that runs into the next day gets a warning.
+- An event has at most 9999 included photos (four-digit sequence numbers).
 - Unknown: no capture date is written. Items keep their sequence order.
 - All times are local, with no time-zone offset written. Calculations must be correct across hours, midnight, month ends, 29 February and year ends.
 
@@ -184,13 +191,15 @@ Undated Grandma's 80th 0007.jpg
 
 With anchors across several days, `{date}` uses each item's own date (e.g. `2009-06-16 Queensland Holiday 0043.jpg`).
 
+The template must contain `{seq}` and `{suffix}`, so no two files get the same name, and must end in `.{ext}`, so every file keeps its extension. Other templates are refused in Settings (the maintainer's decisions, 2026-12-02 and 2026-12-03).
+
 The time is left out by default, because for most prints it is invented. The sequence number already gives the order. Users who want the time can add `{time}` to the template in Settings.
 
 The archive event folder is named `{date} {event}` using the event's start date at its precision.
 
 ### 8.2 Sanitising rules
 
-- Replace `< > : " / \ | ? *` and control characters with nothing (or `-` for `/` and `:`). Collapse repeated spaces.
+- Replace `< > : " / \ | ? *` and control characters with nothing (or `-` for `/` and `:`). Tabs and line breaks become spaces (the maintainer's decision, 2026-12-03). Collapse repeated spaces.
 - Trim trailing spaces and dots.
 - Avoid Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`9`, `LPT1`–`9`).
 - Keep apostrophes, brackets, accented characters and other Unicode letters.
@@ -382,7 +391,7 @@ RGScan/
 Rules:
 - `rgscan-core` decides *what* should happen and produces an `ExportPlan`. It is pure and fully unit-tested.
 - The GUI never calculates dates, builds filenames, calls ExifTool or touches files directly.
-- Suggested crates: the GUI crate RGView uses, `image`, `fast_image_resize`, `rayon`, `serde`/`serde_json`, `csv`, `sha2`, `chrono`, `directories`, `rfd`, `tracing`, `thiserror`/`anyhow`, `tempfile` (tests).
+- Suggested crates: the GUI crate RGView uses, `image`, `fast_image_resize`, `rayon`, `serde`/`serde_json`, `csv`, `sha2`, `jiff` (civil dates; chrono was dropped as unmaintained, RUSTSEC-2026-0543, the maintainer's decision, 2026-12-03), `directories`, `rfd`, `tracing`, `thiserror`/`anyhow`, `tempfile` (tests).
 - Packaging and licence notices as in RGView: `cargo-packager`, `cargo-about`.
 
 ## 15. To confirm with real FastFoto scans (Phase 1)

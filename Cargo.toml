@@ -23,6 +23,10 @@ rgscan-samples = { path = "crates/rgscan-samples" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Calendar dates and times for dating: a proven, maintained calendar rather than
+# hand-written date arithmetic (the maintainer's decisions, 2026-12-02 and 2026-12-03; chrono
+# was dropped as unmaintained, RUSTSEC-2026-0543). Civil dates only: no time zone database.
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 directories = "6"
 # Real paths without Windows' `\\?\` prefix, so they can be shown and compared.
 dunce = "1"

@@ -3,6 +3,46 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
+## [0.4.0] - Unreleased (Phase 3, in progress)
+
+Dating, naming and preview.
+
+### Added
+
+- Milestone 3a, the rules (no interface yet):
+  - Dates: the Exact precision; typed dates (`2009-06-14`, `2009-06`, `2009`, also unpadded
+    such as `2009-6-14`, normalised) checked against the precision; typed times (`14:30`,
+    `9:05`); intervals of 1 s, 10 s, 30 s, 1 min, 5 min or custom whole seconds up to 24 h.
+  - Numbering and dating as in SPECIFICATION §7.2: placeholders for Month and Year, anchors
+    at Day and Exact precision, an error for an anchor earlier than the photo before it, an
+    error for counting past the event's month or year, a warning for counting into the next
+    day at Day precision, at most 9999 photos. Anchors are kept but not used at lower
+    precisions, with a warning.
+  - File and folder names from the template (§8): the template must contain `{seq}` and
+    `{suffix}` and end in `.{ext}`; names are cleaned (tabs and line breaks become spaces),
+    reserved names avoided, the event name shortened for the whole event to keep names
+    within 180 characters, and paths over 250 characters get a warning. The three
+    front-version policies; an enhanced copy with no original is never dropped.
+  - The validator: errors that will block export (template, event name, start date or time,
+    nothing included, the archive folder or a file already there, duplicate names, dating
+    errors, existing dates with no decision) and warnings.
+- Dates use jiff's calendar (`civil::Date`, `civil::DateTime`). chrono was chosen first but
+  dropped before release, as it is now unmaintained (RUSTSEC-2026-0543); its maintainer
+  recommends jiff. Slint still uses chrono internally, which is unaffected (the maintainer's
+  decision, 2026-12-03).
+
+### Changed
+
+- The folder-name parser uses the new date types. No behaviour change.
+- `pin-project-lite` (used by Slint's dependencies) updated from 0.2.18, which has been
+  yanked, to 0.2.19, so `cargo deny` passes.
+
+### Docs
+
+- SPECIFICATION §5.2 (an enhanced copy with no original), §7.1 (typed dates and times),
+  §7.2 (anchors without a time, anchors at lower precisions, counting past the period, at
+  most 9999 photos), §8.1 (template rules), §8.2 (tabs and line breaks) and §14 (jiff).
+
 ## [0.3.0] - 2026-12-02 (Phase 2)
 
 Review and ordering.
