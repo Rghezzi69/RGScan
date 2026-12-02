@@ -26,6 +26,20 @@ Dating, naming and preview.
   - The validator: errors that will block export (template, event name, start date or time,
     nothing included, the archive folder or a file already there, duplicate names, dating
     errors, existing dates with no decision) and warnings.
+- Milestone 3b, the saved data:
+  - Project files are now version 2. They also hold the event's name, description, keywords,
+    place and date-accuracy note, its date settings (precision, start date and time,
+    interval, existing-date decision), and each photo's anchor and existing-date decision.
+    Version 1 files from 0.3.0 still open: the new fields come from the folder name and the
+    settings, and the file is saved as version 2 at the next change (0.3.0 then leaves it
+    alone, as made by a newer version).
+  - Undo and redo also cover anchors, existing-date decisions, the precision, the start date
+    and time, and the interval, one step per change (the maintainer's decision, 2026-12-02).
+  - New settings, with defaults for older settings files: default time (12:00:00), default
+    interval (1 min), filename template, front-version policy (both), creator, copyright,
+    file dates (off) and IPTC-IIM (off).
+  - Keywords are typed separated by `;` or `,`. Keywords and place names used in other
+    events are gathered to suggest while typing (shown in milestone 3c).
 - Dates use jiff's calendar (`civil::Date`, `civil::DateTime`). chrono was chosen first but
   dropped before release, as it is now unmaintained (RUSTSEC-2026-0543); its maintainer
   recommends jiff. Slint still uses chrono internally, which is unaffected (the maintainer's
@@ -39,6 +53,8 @@ Dating, naming and preview.
 
 ### Docs
 
+- SPECIFICATION §9 (keywords, place, suggestions) and §13 (project file versions, undo);
+  ROADMAP Phase 3.
 - SPECIFICATION §5.2 (an enhanced copy with no original), §7.1 (typed dates and times),
   §7.2 (anchors without a time, anchors at lower precisions, counting past the period, at
   most 9999 photos), §8.1 (template rules), §8.2 (tabs and line breaks) and §14 (jiff).

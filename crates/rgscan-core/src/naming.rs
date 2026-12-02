@@ -13,6 +13,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::dates::{PartialDate, Precision};
 use crate::dating::ItemDate;
 use crate::model::Role;
@@ -223,8 +225,8 @@ fn not_reserved(name: String) -> String {
     if is_reserved(&name) { format!("{name}_") } else { name }
 }
 
-/// Which front versions are archived (SPECIFICATION §5.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// Which front versions are archived (SPECIFICATION §5.2). Saved by name (`"Both"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum FrontVersions {
     /// Original → `…0001.jpg`, enhanced → `…0001_enhanced.jpg`.
     #[default]

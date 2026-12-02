@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 use image::RgbImage;
 use rgscan_core::arrangement::Arrangement;
+use rgscan_core::dating::DatingFields;
+use rgscan_core::event_info::EventInfo;
 use rgscan_core::model::PhotoItem;
 use rgscan_core::project::{
     CurrentItem, FingerprintEntry, PROJECT_SCHEMA_VERSION, Presence, ProjectFile, Reconciled,
@@ -86,6 +88,8 @@ pub struct Preview {
 pub struct EventView {
     pub loaded: LoadedEvent,
     pub arrangement: Arrangement,
+    /// The event's name, description, keywords and place.
+    pub info: EventInfo,
     pub selection: Selection,
     pub project: ProjectLink,
     /// Generation of the thumbnail and preview jobs for this event.
@@ -124,12 +128,15 @@ impl EventView {
         loaded: LoadedEvent,
         reconciled: Reconciled,
         project: ProjectLink,
+        info: EventInfo,
+        dating: DatingFields,
         generation: u64,
     ) -> Self {
-        let arrangement = Arrangement::new(reconciled.entries);
+        let arrangement = Arrangement::new(reconciled.entries, dating);
         let mut view = Self {
             loaded,
             arrangement,
+            info,
             selection: Selection::default(),
             project,
             generation,
@@ -190,6 +197,8 @@ impl EventView {
             source: Source { folder: self.loaded.folder.name.clone() },
             fingerprint,
             items: self.arrangement.records(),
+            event: Some(self.info.clone()),
+            dating: Some(self.arrangement.dating().clone()),
         }
     }
 
@@ -542,5 +551,33 @@ mod tests {
         assert_eq!(columns_for(2.0 * GRID_PADDING + TILE_WIDTH), 1);
         assert_eq!(columns_for(2.0 * GRID_PADDING + PITCH_X + TILE_WIDTH), 2);
         assert_eq!(columns_for(2.0 * GRID_PADDING + PITCH_X + TILE_WIDTH - 1.0), 1);
+    }
+
+    #[test]
+    fn the_event_fields_and_date_settings_are_saved_back() {
+        use rgscan_core::dates::{Precision, parse_date};
+        use rgscan_core::project::reconcile;
+        use rgscan_files::scan::EventFolder;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.jpg"), b"x").unwrap();
+        let folder = EventFolder { name: "2009-06 Trip".into(), path: dir.path().to_path_buf() };
+        let loaded =
+            crate::event_loader::load_event(&folder, true, |_| Err("no ExifTool".into())).unwrap();
+        let (current, present) = current_items(&loaded);
+        let reconciled = reconcile(&[], &current, &present);
+        let info = EventInfo { name: "Trip up north".into(), ..EventInfo::default() };
+        let mut dating = DatingFields::suggested(&loaded.suggestion, Default::default());
+        assert_eq!(dating.precision, Precision::Month);
+        dating.start = Some(parse_date("2009-07").unwrap());
+        let link = ProjectLink { can_update: true, ..ProjectLink::default() };
+        let mut view = EventView::new(loaded, reconciled, link, info.clone(), dating.clone(), 1);
+        let p = view.project_file();
+        assert_eq!(p.schema_version, PROJECT_SCHEMA_VERSION);
+        assert_eq!((p.event, p.dating.as_ref()), (Some(info), Some(&dating)));
+        // An undone date change is saved as undone.
+        view.arrangement.set_dating(|d| d.precision = Precision::Year);
+        assert_eq!(view.project_file().dating.unwrap().precision, Precision::Year);
+        view.arrangement.undo();
+        assert_eq!(view.project_file().dating, Some(dating));
     }
 }

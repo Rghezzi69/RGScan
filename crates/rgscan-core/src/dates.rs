@@ -9,13 +9,14 @@
 use std::fmt;
 
 use jiff::civil::{Date, Time};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The years RGScan accepts. Scanned prints are from long before 2199; the limits keep typing
 /// mistakes (`20009`) out.
 pub const YEARS: std::ops::RangeInclusive<i32> = 1800..=2199;
 
-/// How much of an event's date is known (SPECIFICATION §3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// How much of an event's date is known (SPECIFICATION §3). Saved by name (`"Day"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Precision {
     /// Date and time.
     Exact,
@@ -286,6 +287,82 @@ impl fmt::Display for Interval {
             parts.push(format!("{s} s"));
         }
         f.write_str(&parts.join(" "))
+    }
+}
+
+impl Serialize for PartialDate {
+    /// As typed: `"2009-06-14"`, `"2009-06"` or `"2009"`.
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for PartialDate {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        parse_date(&text).map_err(|e| serde::de::Error::custom(format!("date {text:?}: {e}")))
+    }
+}
+
+impl Serialize for Interval {
+    /// In seconds.
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u32(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Interval {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let seconds = u32::deserialize(d)?;
+        Interval::from_seconds(seconds).ok_or_else(|| {
+            serde::de::Error::custom(format!("interval must be 1 to 86400 seconds, not {seconds}"))
+        })
+    }
+}
+
+/// Saves a time as `"14:30:00"`: `#[serde(with = "crate::dates::time_text")]`.
+pub mod time_text {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(t: &Time, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format_time(*t))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Time, D::Error> {
+        let text = String::deserialize(d)?;
+        parse_time(&text).map_err(|e| serde::de::Error::custom(format!("time {text:?}: {e}")))
+    }
+}
+
+/// Saves an optional time as `"14:30:00"`, or leaves it out.
+pub mod opt_time_text {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(t: &Option<Time>, s: S) -> Result<S::Ok, S::Error> {
+        match t {
+            Some(t) => time_text::serialize(t, s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Time>, D::Error> {
+        #[derive(Deserialize)]
+        struct Wrapped(#[serde(with = "time_text")] Time);
+        Ok(Option::<Wrapped>::deserialize(d)?.map(|w| w.0))
+    }
+}
+
+/// Saves a whole date as `"2009-06-16"`.
+pub mod day_text {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(date: &Date, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&PartialDate::from_date(*date))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
+        let text = String::deserialize(d)?;
+        parse_day(&text).map_err(|e| serde::de::Error::custom(format!("date {text:?}: {e}")))
     }
 }
 

@@ -48,6 +48,7 @@ There are no features planned after 1.0. Anything new needs a spec change first.
 - Filename template with tokens, and the archive folder name.
 - Preview table and validator. Conflicts block export.
 - Settings: default time, interval, template, front-version policy, creator/copyright, file-date options, IPTC-IIM option.
+- Dates use jiff's calendar; typed dates accept unpadded input; templates must contain `{seq}` and `{suffix}` and end in `.{ext}`; undo also covers anchors, existing-date decisions, precision, start date/time and interval; keywords and place names used in other events are suggested while typing (the maintainer's decisions, 2026-12-02 and 2026-12-03).
 
 **Done when:** all date and naming unit tests pass, and the preview matches the spec for every precision. Still nothing is written.
 

@@ -211,7 +211,7 @@ mod tests {
                     &current,
                     &present,
                 );
-                let mut arrangement = Arrangement::new(reconciled.entries);
+                let mut arrangement = Arrangement::new(reconciled.entries, Default::default());
                 let all: BTreeSet<usize> = (0..arrangement.len()).collect();
                 arrangement.rotate(&all, Side::Front, 1);
                 arrangement.toggle_excluded(&all);
@@ -223,6 +223,8 @@ mod tests {
                     source: Source { folder: event.name.clone() },
                     fingerprint: Vec::new(),
                     items: arrangement.records(),
+                    event: None,
+                    dating: None,
                 };
                 let (path, create) = match found {
                     Some((path, _)) => (path, false),

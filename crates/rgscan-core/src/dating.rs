@@ -17,7 +17,10 @@
 use jiff::SignedDuration;
 use jiff::civil::{Date, DateTime, Time};
 
+use serde::{Deserialize, Serialize};
+
 use crate::dates::{Interval, PartialDate, Precision};
+use crate::folder_name::FolderSuggestion;
 
 /// The highest sequence number (four digits, SPECIFICATION §3).
 pub const MAX_SEQUENCE: u32 = 9999;
@@ -35,11 +38,85 @@ pub struct EventDating {
     pub default_time: Time,
 }
 
-/// A photo's own date, and optionally its time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A photo's own date, and optionally its time. Saved as `{"date": "2009-06-16", "time":
+/// "08:15:00"}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Anchor {
+    #[serde(with = "crate::dates::day_text")]
     pub date: Date,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::dates::opt_time_text"
+    )]
     pub time: Option<Time>,
+}
+
+/// What to do with a photo's existing capture date (SPECIFICATION §7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExistingDateDecision {
+    /// Write the calculated date over it.
+    Replace,
+    /// Keep the date already in the scan.
+    Keep,
+    /// Leave the photo out of the export.
+    Exclude,
+}
+
+/// An event's date settings as saved in its project file. They are undone and redone together
+/// with the photos' changes, since they change every photo's date (the maintainer's decision,
+/// 2026-12-02). The default time is a setting, not part of the event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatingFields {
+    pub precision: Precision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<PartialDate>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::dates::opt_time_text"
+    )]
+    pub start_time: Option<Time>,
+    #[serde(default)]
+    pub interval: Interval,
+    /// The decision for every photo with an existing date, unless the photo has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_dates: Option<ExistingDateDecision>,
+}
+
+impl Default for DatingFields {
+    fn default() -> Self {
+        Self {
+            precision: Precision::Unknown,
+            start: None,
+            start_time: None,
+            interval: Interval::default(),
+            existing_dates: None,
+        }
+    }
+}
+
+impl DatingFields {
+    /// What the folder name suggests (SPECIFICATION §6), with the default interval.
+    pub fn suggested(suggestion: &FolderSuggestion, interval: Interval) -> Self {
+        Self {
+            precision: suggestion.precision(),
+            start: suggestion.date,
+            interval,
+            ..Self::default()
+        }
+    }
+
+    /// The settings for [`calculate`].
+    pub fn event_dating(&self, default_time: Time) -> EventDating {
+        EventDating {
+            precision: self.precision,
+            start: self.start,
+            start_time: self.start_time,
+            interval: self.interval,
+            default_time,
+        }
+    }
 }
 
 /// One photo, in order.

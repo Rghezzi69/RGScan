@@ -240,6 +240,8 @@ Optional settings (off by default):
 
 All other existing metadata in the scan is preserved.
 
+Keywords are typed separated by `;` or `,`; spaces around them are trimmed and repeats dropped. Place has four fields: Location, City, State and Country. While typing a keyword or place name, RGScan suggests matching ones already used in other events, so the spelling stays the same across events (the maintainer's decisions, 2026-12-02).
+
 These fields are chosen so that digiKam, Windows Explorer, Lightroom and phone galleries show the date, title and keywords. digiKam compatibility is checked in Phase 4.
 
 ## 10. Export
@@ -356,6 +358,8 @@ A right-click on a photo that is not selected selects only that photo, then show
   - Photo items are known by their main file name. Items are never dropped because their files are missing: a missing item keeps its place, exclusion and rotation, is listed in a notice and shown in the grid as missing, and comes back as it was when its files reappear (the maintainer's decision, 2026-12-01). New files are added at the end.
   - If the event's scan folder or the scans root is unavailable, the project file is not changed at all (the maintainer's decision, 2026-12-01). Edits stay in memory while RGScan is open, with a notice, and are saved automatically as soon as the folder is reachable again: RGScan tries again every 5 seconds while any are unsaved, on Refresh (F5), at the next change and when the event is reopened. Closing RGScan while changes are unsaved asks first: "Changes to <event> haven't been saved because <reason>. Close anyway?" (the maintainer's decisions, 2026-12-01 and 2026-12-02).
   - A project file that cannot be read, or that was made by a newer RGScan, is left as it is.
+  - Schema versions: 1 (0.3.0) holds the order, exclusions and rotations; 2 (0.4.0) adds the event fields, the date settings (precision, start date and time, interval, the event's existing-date decision), anchors and each photo's existing-date decision. A version 1 file is read with the event fields and date settings taken from the folder name and the settings, and is saved as version 2 at the next change; RGScan 0.3.0 then leaves it alone as made by a newer version.
+  - Undo and redo cover the order, exclusions, rotations, anchors, existing-date decisions, precision, start date and time, and interval; each committed change is one step. The text fields (name, description, keywords, place) rely on their text boxes' own undo (the maintainer's decision, 2026-12-02).
 - Settings and project files are UTF-8 JSON. A UTF-8 byte-order mark at the start (as some editors save) is accepted when reading; RGScan never writes one (the maintainer's request, 2026-12-02).
 - Saves happen automatically after each change, atomically (write to a temporary file, then rename).
 

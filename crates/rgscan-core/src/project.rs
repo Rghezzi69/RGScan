@@ -16,9 +16,17 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::dating::{Anchor, DatingFields, ExistingDateDecision};
+use crate::event_info::EventInfo;
+
 /// Version of the project file layout. A file with a higher version was made by a newer RGScan;
 /// it is shown but never changed.
-pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+///
+/// - 1 (0.3.0): order, exclusions and rotations.
+/// - 2 (0.4.0): adds the event's fields, its date settings, anchors and existing-date
+///   decisions. A version 1 file is read with none of these; they are then taken from the
+///   folder name and the settings, and saved as version 2 at the next change.
+pub const PROJECT_SCHEMA_VERSION: u32 = 2;
 
 /// The file name ending of project files.
 pub const PROJECT_EXTENSION: &str = ".rgscan.json";
@@ -97,6 +105,12 @@ pub struct ItemRecord {
     /// Rotation of the back.
     #[serde(default, skip_serializing_if = "Rotation::is_none")]
     pub rotate_back: Rotation,
+    /// The photo's own date (Day and Exact precision).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Anchor>,
+    /// The photo's own existing-date decision, over the event's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_date: Option<ExistingDateDecision>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -110,6 +124,8 @@ impl ItemRecord {
             excluded: false,
             rotate: Rotation::NONE,
             rotate_back: Rotation::NONE,
+            anchor: None,
+            existing_date: None,
         }
     }
 }
@@ -141,6 +157,12 @@ pub struct ProjectFile {
     /// The photo items in order. Missing items are kept.
     #[serde(default)]
     pub items: Vec<ItemRecord>,
+    /// The event's name, description, keywords and place. `None` in a version 1 file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<EventInfo>,
+    /// The event's date settings. `None` in a version 1 file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dating: Option<DatingFields>,
 }
 
 impl ProjectFile {
@@ -297,7 +319,7 @@ mod tests {
             file: file.into(),
             excluded,
             rotate: Rotation::from_quarter_turns(rotate),
-            rotate_back: Rotation::NONE,
+            ..ItemRecord::new(file)
         }
     }
 
@@ -331,13 +353,87 @@ mod tests {
             source: Source { folder: "2009-06 Queensland Holiday".into() },
             fingerprint: vec![FingerprintEntry { name: "FastFoto_0001.jpg".into(), size: 10 }],
             items: vec![rec("FastFoto_0002.jpg", true, 1), rec("FastFoto_0001.jpg", false, 0)],
+            event: None,
+            dating: None,
         };
         let back = ProjectFile::from_json(p.to_json().as_bytes()).unwrap();
         assert_eq!(back, p);
         assert!(back.can_update());
-        let newer = p.to_json().replace("\"schema_version\": 1", "\"schema_version\": 2");
+        let newer = p.to_json().replace("\"schema_version\": 2", "\"schema_version\": 3");
         assert!(!ProjectFile::from_json(newer.as_bytes()).unwrap().can_update());
         assert!(ProjectFile::from_json(b"{ not json").is_err());
+    }
+
+    #[test]
+    fn a_version_1_file_is_read_without_the_new_fields() {
+        // As written by RGScan 0.3.0.
+        let v1 = r#"{
+  "schema_version": 1,
+  "id": "2009-06 Queensland Holiday-0000abcd",
+  "source": { "folder": "2009-06 Queensland Holiday" },
+  "fingerprint": [ { "name": "FastFoto_0001.jpg", "size": 10 } ],
+  "items": [ { "file": "FastFoto_0001.jpg", "rotate": 90 } ]
+}"#;
+        let p = ProjectFile::from_json(v1.as_bytes()).unwrap();
+        assert!(p.can_update());
+        assert_eq!((p.event, p.dating), (None, None));
+        assert_eq!((p.items[0].anchor, p.items[0].existing_date), (None, None));
+    }
+
+    #[test]
+    fn version_2_fields_round_trip() {
+        use crate::dates::{Interval, Precision, parse_date, parse_day, parse_time};
+        use crate::event_info::Place;
+        let mut anchored = rec("FastFoto_0002.jpg", false, 0);
+        anchored.anchor = Some(Anchor {
+            date: parse_day("2009-06-16").unwrap(),
+            time: Some(parse_time("08:15").unwrap()),
+        });
+        anchored.existing_date = Some(ExistingDateDecision::Keep);
+        let p = ProjectFile {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            id: "x".into(),
+            source: Source { folder: "2009-06 Queensland Holiday".into() },
+            fingerprint: Vec::new(),
+            items: vec![rec("FastFoto_0001.jpg", false, 0), anchored],
+            event: Some(EventInfo {
+                name: "Queensland Holiday".into(),
+                keywords: vec!["Beach".into(), "Family".into()],
+                place: Place { city: "Noosa".into(), ..Place::default() },
+                ..EventInfo::default()
+            }),
+            dating: Some(DatingFields {
+                precision: Precision::Exact,
+                start: Some(parse_date("2009-06-14").unwrap()),
+                start_time: Some(parse_time("9:30").unwrap()),
+                interval: Interval::from_seconds(90).unwrap(),
+                existing_dates: Some(ExistingDateDecision::Replace),
+            }),
+        };
+        let text = p.to_json();
+        assert_eq!(ProjectFile::from_json(text.as_bytes()).unwrap(), p);
+        // Readable values in the file.
+        for part in [
+            r#""precision": "Exact""#,
+            r#""start": "2009-06-14""#,
+            r#""start_time": "09:30:00""#,
+            r#""interval": 90"#,
+            r#""existing_dates": "Replace""#,
+            r#""date": "2009-06-16""#,
+            r#""time": "08:15:00""#,
+            r#""existing_date": "Keep""#,
+        ] {
+            assert!(text.contains(part), "{part} in {text}");
+        }
+        // Values that cannot be right are refused, so the file is left alone.
+        for (good, bad) in [
+            (r#""start": "2009-06-14""#, r#""start": "2009-02-30""#),
+            (r#""interval": 90"#, r#""interval": 0"#),
+            (r#""start_time": "09:30:00""#, r#""start_time": "25:00:00""#),
+            (r#""precision": "Exact""#, r#""precision": "Week""#),
+        ] {
+            assert!(ProjectFile::from_json(text.replace(good, bad).as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]

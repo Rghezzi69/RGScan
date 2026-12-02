@@ -329,6 +329,8 @@ mod tests {
                 source: Source { folder: "2009-06 Queensland Holiday".into() },
                 fingerprint: Vec::new(),
                 items: items.iter().map(|f| ItemRecord::new(*f)).collect(),
+                event: None,
+                dating: None,
             },
             store: s.store.clone(),
             source_dir: s.source.clone(),

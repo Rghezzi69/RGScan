@@ -16,6 +16,8 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 
 use rgscan_core::arrangement::{Arrangement, Side};
+use rgscan_core::dating::DatingFields;
+use rgscan_core::event_info::EventInfo;
 use rgscan_core::paths::CASE_INSENSITIVE;
 use rgscan_core::project::reconcile;
 use rgscan_core::selection::Move;
@@ -80,6 +82,10 @@ pub struct Opened {
     project: ProjectLink,
     /// A project file was found for this folder.
     existed: bool,
+    /// The event's fields and date settings from its project file (`None` if there is no
+    /// file, or it is a version 1 file).
+    event: Option<EventInfo>,
+    dating: Option<DatingFields>,
     /// The project files could not be listed.
     index_problem: Option<String>,
 }
@@ -544,9 +550,14 @@ impl App {
                     None => Default::default(),
                 };
                 let (current, present) = current_items(&loaded);
+                let (mut event, mut dating) = (None, None);
                 let (mut saved, mut project, mut existed) = match index.find(&folder.name) {
                     Some((path, p)) => (
-                        p.items.clone(),
+                        {
+                            event = p.event.clone();
+                            dating = p.dating.clone();
+                            p.items.clone()
+                        },
                         ProjectLink {
                             path: Some(path.clone()),
                             id: Some(p.id.clone()),
@@ -560,6 +571,8 @@ impl App {
                 };
                 if let Some((unsaved, path)) = unsaved {
                     saved = unsaved.items;
+                    event = unsaved.event;
+                    dating = unsaved.dating;
                     if project.path.is_none() && path.is_some() {
                         project.id = Some(unsaved.id);
                         project.path = path;
@@ -567,7 +580,7 @@ impl App {
                     existed = true;
                 }
                 let reconciled = reconcile(&saved, &current, &present);
-                Opened { loaded, reconciled, project, existed, index_problem }
+                Opened { loaded, reconciled, project, existed, index_problem, event, dating }
             });
             post(move |app| app.event_loaded(generation, result));
         });
@@ -593,7 +606,12 @@ impl App {
                 return;
             }
         };
-        let Opened { loaded, reconciled, project, existed, index_problem } = opened;
+        let Opened { loaded, reconciled, project, existed, index_problem, event, dating } = opened;
+        // A new event, or a version 1 project file: from the folder name and the settings.
+        let info = event.unwrap_or_else(|| EventInfo::suggested(&loaded.suggestion));
+        let dating = dating.unwrap_or_else(|| {
+            DatingFields::suggested(&loaded.suggestion, self.settings.default_interval)
+        });
         let name = loaded.folder.name.clone();
         if let Some(e) = index_problem {
             self.add_notice(format!(
@@ -627,12 +645,11 @@ impl App {
                 })
                 .collect(),
         ));
-        let s = &loaded.suggestion;
         w.set_event_open(true);
         w.set_event_folder(loaded.folder.name.as_str().into());
-        w.set_event_name(s.name.as_str().into());
-        w.set_event_date(s.date.map(|d| d.to_string()).unwrap_or_default().into());
-        w.set_event_precision(s.precision().label().into());
+        w.set_event_name(info.name.as_str().into());
+        w.set_event_date(dating.start.map(|d| d.to_string()).unwrap_or_default().into());
+        w.set_event_precision(dating.precision.label().into());
         w.set_event_problem(loaded.metadata_problem.clone().unwrap_or_default().into());
         w.set_can_edit(project.can_update);
         let unsaved = self.pending.has_failed(&loaded.folder.path);
@@ -647,7 +664,7 @@ impl App {
             .into(),
         );
 
-        let mut view = EventView::new(loaded, reconciled, project, generation);
+        let mut view = EventView::new(loaded, reconciled, project, info, dating, generation);
         // The grid reports its size only when it changes, so a newly opened event starts
         // from the size it has now (at the top, where it is scrolled to below).
         view.set_viewport(0.0, self.grid_size.0, self.grid_size.1);

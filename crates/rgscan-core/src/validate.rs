@@ -11,16 +11,7 @@ use crate::dates::Precision;
 use crate::dating::{Dating, EventProblem, ItemProblem};
 use crate::naming::{EventNames, MAX_NAME_CHARS, PATH_WARNING_UNITS, TemplateError};
 
-/// What to do with a photo's existing capture date (SPECIFICATION §7.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ExistingDateDecision {
-    /// Write the calculated date over it.
-    Replace,
-    /// Keep the date already in the scan.
-    Keep,
-    /// Leave the photo out of the export.
-    Exclude,
-}
+pub use crate::dating::ExistingDateDecision;
 
 /// The decision that applies to a photo: its own, or else the event's.
 pub fn effective_decision(

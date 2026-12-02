@@ -8,6 +8,7 @@
 pub mod arrangement;
 pub mod dates;
 pub mod dating;
+pub mod event_info;
 pub mod folder_name;
 pub mod grouping;
 pub mod launch;

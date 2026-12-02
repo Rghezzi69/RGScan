@@ -190,6 +190,8 @@ mod tests {
             source: Source { folder: folder.into() },
             fingerprint: Vec::new(),
             items: items.iter().map(|f| ItemRecord::new(*f)).collect(),
+            event: None,
+            dating: None,
         }
     }
 

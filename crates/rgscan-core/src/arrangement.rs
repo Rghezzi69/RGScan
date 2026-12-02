@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The order and choices of an open event's photo items, with undo and redo (ROADMAP Phase 2).
+//! The order and choices of an open event's photo items, and the event's date settings, with
+//! undo and redo (ROADMAP Phase 2 and 3). Each committed change is one step: a move, an
+//! exclusion, a rotation, an anchor, an existing-date decision, or a change to the precision,
+//! start date or time, interval or the event's existing-date decision (the maintainer's
+//! decision, 2026-12-02). The event's text fields are not part of undo.
 //!
 //! The arrangement holds every entry of the project, including hidden ones (see
 //! [`Presence::Hidden`]), but the grid shows and edits only the visible ones (present and
@@ -8,6 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::dating::{Anchor, DatingFields, ExistingDateDecision};
 use crate::project::{Entry, ItemRecord, Presence, Rotation};
 
 /// How many edits can be undone.
@@ -21,18 +26,26 @@ pub enum Side {
     Back,
 }
 
+/// What undo and redo restore.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Snapshot {
+    entries: Vec<Entry>,
+    dating: DatingFields,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Arrangement {
     entries: Vec<Entry>,
+    dating: DatingFields,
     /// Indexes into `entries` of the visible entries, in order.
     visible: Vec<usize>,
-    undo: Vec<Vec<Entry>>,
-    redo: Vec<Vec<Entry>>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
 }
 
 impl Arrangement {
-    pub fn new(entries: Vec<Entry>) -> Self {
-        let mut a = Self { entries, ..Self::default() };
+    pub fn new(entries: Vec<Entry>, dating: DatingFields) -> Self {
+        let mut a = Self { entries, dating, ..Self::default() };
         a.reindex();
         a
     }
@@ -94,12 +107,28 @@ impl Arrangement {
         !self.redo.is_empty()
     }
 
+    fn snapshot(&self) -> Snapshot {
+        Snapshot { entries: self.entries.clone(), dating: self.dating.clone() }
+    }
+
+    fn restore(&mut self, s: Snapshot) -> Snapshot {
+        let now = self.snapshot();
+        self.entries = s.entries;
+        self.dating = s.dating;
+        now
+    }
+
     /// Applies `edit` to the entries; if it changed anything, records the old state for undo.
     fn edit(&mut self, edit: impl FnOnce(&mut Vec<Entry>, &[usize])) -> bool {
-        let before = self.entries.clone();
         let visible = self.visible.clone();
-        edit(&mut self.entries, &visible);
-        if self.entries == before {
+        self.change(|entries, _| edit(entries, &visible))
+    }
+
+    /// Applies a change to the entries or the date settings as one undo step.
+    fn change(&mut self, change: impl FnOnce(&mut Vec<Entry>, &mut DatingFields)) -> bool {
+        let before = self.snapshot();
+        change(&mut self.entries, &mut self.dating);
+        if self.snapshot() == before {
             return false;
         }
         self.undo.push(before);
@@ -113,16 +142,53 @@ impl Arrangement {
 
     pub fn undo(&mut self) -> bool {
         let Some(previous) = self.undo.pop() else { return false };
-        self.redo.push(std::mem::replace(&mut self.entries, previous));
+        let now = self.restore(previous);
+        self.redo.push(now);
         self.reindex();
         true
     }
 
     pub fn redo(&mut self) -> bool {
         let Some(next) = self.redo.pop() else { return false };
-        self.undo.push(std::mem::replace(&mut self.entries, next));
+        let now = self.restore(next);
+        self.undo.push(now);
         self.reindex();
         true
+    }
+
+    /// The event's date settings.
+    pub fn dating(&self) -> &DatingFields {
+        &self.dating
+    }
+
+    /// Changes the event's date settings, as one undo step. Returns false if nothing changed.
+    pub fn set_dating(&mut self, f: impl FnOnce(&mut DatingFields)) -> bool {
+        self.change(|_, dating| f(dating))
+    }
+
+    /// Sets or removes the anchor of the visible entry at `pos`.
+    pub fn set_anchor(&mut self, pos: usize, anchor: Option<Anchor>) -> bool {
+        self.edit(|entries, visible| {
+            if let Some(&i) = visible.get(pos) {
+                entries[i].record.anchor = anchor;
+            }
+        })
+    }
+
+    /// Sets the selected entries' own existing-date decision, or clears it (`None`) so the
+    /// event's applies.
+    pub fn set_existing_date(
+        &mut self,
+        selected: &BTreeSet<usize>,
+        decision: Option<ExistingDateDecision>,
+    ) -> bool {
+        self.edit(|entries, visible| {
+            for &pos in selected {
+                if let Some(&i) = visible.get(pos) {
+                    entries[i].record.existing_date = decision;
+                }
+            }
+        })
     }
 
     /// Moves the selected entries, keeping their order, so they sit before the entry now at
@@ -276,6 +342,7 @@ mod tests {
                     Entry { record: ItemRecord::new(name), presence }
                 })
                 .collect(),
+            DatingFields::default(),
         )
     }
 
@@ -375,6 +442,44 @@ mod tests {
         // A new edit clears what could be redone.
         a.rotate(&set(&[0]), Side::Front, 1);
         assert!(!a.can_redo());
+    }
+
+    #[test]
+    fn date_settings_anchors_and_decisions_are_undone_step_by_step() {
+        use crate::dates::{Interval, Precision, parse_date, parse_day};
+        let mut a = arrangement(&["1", "~h", "2", "3"]);
+        assert!(a.set_dating(|d| {
+            d.precision = Precision::Day;
+            d.start = Some(parse_date("2009-06-14").unwrap());
+        }));
+        assert!(a.set_dating(|d| d.interval = Interval::from_seconds(10).unwrap()));
+        // Setting the same value again is not a step.
+        assert!(!a.set_dating(|d| d.interval = Interval::from_seconds(10).unwrap()));
+        let anchor = Anchor { date: parse_day("2009-06-16").unwrap(), time: None };
+        assert!(a.set_anchor(1, Some(anchor)));
+        assert_eq!(a.get(1).unwrap().record.file, "2", "visible positions, hidden skipped");
+        assert_eq!(a.get(1).unwrap().record.anchor, Some(anchor));
+        assert!(a.set_existing_date(&set(&[0, 2]), Some(ExistingDateDecision::Keep)));
+        assert!(!a.set_anchor(9, Some(anchor)), "no such photo");
+
+        assert!(a.undo());
+        assert_eq!(a.get(0).unwrap().record.existing_date, None);
+        assert!(a.undo());
+        assert_eq!(a.get(1).unwrap().record.anchor, None);
+        assert!(a.undo());
+        assert_eq!(a.dating().interval, Interval::default());
+        assert_eq!(a.dating().precision, Precision::Day);
+        assert!(a.undo());
+        assert_eq!(a.dating(), &DatingFields::default());
+        assert!(!a.undo());
+        assert!(a.redo() && a.redo());
+        assert_eq!(a.dating().interval.seconds(), 10);
+        // The records saved include the anchor and decision once redone.
+        assert!(a.redo() && a.redo());
+        let records = a.records();
+        assert_eq!(records[2].anchor, Some(anchor));
+        assert_eq!(records[3].existing_date, Some(ExistingDateDecision::Keep));
+        assert_eq!(records[1].file, "h");
     }
 
     #[test]
