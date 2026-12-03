@@ -3,8 +3,8 @@
 // the ExifTool status in the status bar, and the first-run / Settings dialog. Phase 1: the
 // events list and the suggested name and date. Phase 2: the thumbnail grid (ordering,
 // exclusion, rotation), the large preview, and the selected photo's details. Phase 3: the event
-// panel, the selected photo's anchor and existing-date choice, and the Settings dialog's dating,
-// naming and metadata options.
+// panel, the selected photo's anchor and existing-date choice, the Settings dialog's dating,
+// naming and metadata options, the preview table, and the error and warning counts.
 
 import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 
@@ -48,6 +48,48 @@ export struct DetailRow {
     error: bool,
 }
 
+// One row of the preview table near the view (Phase 3d). `y` and `height` are worked out in
+// Rust (rows grow with their files and warnings). kind: 0 ready, 1 warning, 2 error, 3 not
+// archived.
+export struct TableRow {
+    pos: int,
+    y: length,
+    height: length,
+    seq: string,
+    sources: string,
+    existing: string,
+    new-date: string,
+    destinations: string,
+    status: string,
+    kind: int,
+    warnings: string,
+    selected: bool,
+    current: bool,
+}
+
+struct TableColumn {
+    title: string,
+    x: length,
+    width: length,
+}
+
+// The preview table's columns (keep in step with preview_table.rs: one line is 20px, a row
+// has 8px of padding).
+global TableMetrics {
+    out property <length> header-height: 28px;
+    out property <length> line-height: 20px;
+    out property <[TableColumn]> columns: [
+        { title: "No.", x: 0px, width: 60px },
+        { title: "Source files", x: 60px, width: 200px },
+        { title: "Existing date", x: 260px, width: 200px },
+        { title: "New date and time", x: 460px, width: 380px },
+        { title: "Archived as", x: 840px, width: 330px },
+        { title: "Status", x: 1170px, width: 84px },
+        { title: "Warnings", x: 1254px, width: 520px },
+    ];
+    out property <length> width: 1774px;
+}
+
 // The event panel's fields (Phase 3). Text fields are saved as they are typed; dates, times
 // and the interval when Enter is pressed or the field is left (`committed`), each such change
 // being one undo step. `field` names: "name", "description", "keywords", "location", "city",
@@ -81,7 +123,7 @@ export global EventForm {
     // The event's own problems (no name, no start date, the template …).
     in property <[DetailRow]> issues;
     // Words used in other events that start with what is being typed in `suggest-field`.
-    in property <string> suggest-field;
+    in-out property <string> suggest-field;
     in property <[string]> suggestions;
     callback text-edited(field: string, text: string);
     callback committed(field: string);
@@ -97,6 +139,8 @@ export global PhotoForm {
     in property <bool> editable;
     // Anchors are used at the event's precision (Day or Exact).
     in property <bool> anchors-used;
+    // The photo has an anchor (it can be removed at any precision).
+    in property <bool> has-anchor;
     in-out property <string> anchor-date;
     in-out property <string> anchor-time;
     in property <string> anchor-problem;
@@ -108,6 +152,7 @@ export global PhotoForm {
     callback anchor-edited();
     callback anchor-committed();
     callback anchor-here();
+    callback anchor-removed();
     callback existing-chosen(index: int);
 }
 
@@ -346,24 +391,28 @@ component TextField inherits VerticalLayout {
     }
 }
 
-// Words to pick from while typing. Clicking one completes the field.
+// Words to pick from while typing. Clicking one completes the field; so does Enter on the
+// one chosen with the arrow keys (`highlighted`).
 component Suggestions inherits VerticalLayout {
     in property <[string]> words;
+    in property <int> highlighted: -1;
     callback picked(word: string);
     spacing: 2px;
-    for word in root.words: Rectangle {
+    for word[i] in root.words: Rectangle {
         height: 24px;
         border-radius: 3px;
-        background: touch.has-hover ? Palette.selection-background.with-alpha(0.5)
+        background: i == root.highlighted ? Palette.selection-background
+            : touch.has-hover ? Palette.selection-background.with-alpha(0.5)
             : Palette.foreground.with-alpha(0.06);
-        accessible-role: button;
+        accessible-role: list-item;
         accessible-label: "Use " + word;
+        accessible-item-selected: i == root.highlighted;
         accessible-action-default => { root.picked(word); }
         Text {
             x: 8px;
             text: word;
             vertical-alignment: center;
-            color: Palette.foreground;
+            color: i == root.highlighted ? Palette.selection-foreground : Palette.foreground;
         }
         touch := TouchArea {
             mouse-cursor: pointer;
@@ -372,23 +421,65 @@ component Suggestions inherits VerticalLayout {
     }
 }
 
-// A field of the event panel that suggests words used in other events.
+// A field of the event panel that suggests words used in other events. While suggestions
+// are shown, ↓ and ↑ move through them, Enter uses the chosen one and Esc closes them (the
+// maintainer's request, 2026-12-03).
 component SuggestField inherits VerticalLayout {
     in property <string> field;
     in property <string> label;
     in property <string> placeholder;
     in-out property <string> text;
+    property <bool> open: EventForm.suggest-field == root.field && EventForm.suggestions.length > 0;
+    property <int> highlighted: -1;
     spacing: 2px;
-    input := TextField {
-        label: root.label;
-        placeholder: root.placeholder;
-        enabled: EventForm.editable;
-        text <=> root.text;
-        edited(t) => { EventForm.text-edited(root.field, t); }
+    // Sees the keys before the text box does; takes no focus itself.
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (!root.open) {
+                return reject;
+            }
+            if (event.text == Key.DownArrow) {
+                root.highlighted = min(root.highlighted + 1, EventForm.suggestions.length - 1);
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                root.highlighted = max(root.highlighted - 1, -1);
+                return accept;
+            }
+            if (event.text == Key.Return && root.highlighted >= 0
+                    && root.highlighted < EventForm.suggestions.length) {
+                EventForm.suggestion-picked(root.field, EventForm.suggestions[root.highlighted]);
+                root.highlighted = -1;
+                input.cursor-to-end();
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                EventForm.suggest-field = "";
+                root.highlighted = -1;
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            input := TextField {
+                label: root.label;
+                placeholder: root.placeholder;
+                enabled: EventForm.editable;
+                text <=> root.text;
+                edited(t) => {
+                    root.highlighted = -1;
+                    EventForm.text-edited(root.field, t);
+                }
+            }
+        }
     }
-    if EventForm.suggest-field == root.field && EventForm.suggestions.length > 0: Suggestions {
+    if root.open: Suggestions {
         words: EventForm.suggestions;
+        highlighted: root.highlighted;
         picked(w) => {
+            root.highlighted = -1;
             EventForm.suggestion-picked(root.field, w);
             input.cursor-to-end();
         }
@@ -1263,10 +1354,20 @@ component PhotoEditor inherits VerticalLayout {
                     }
                 }
             }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
             Button {
                 text: "Here";
                 enabled: PhotoForm.editable && PhotoForm.anchors-used;
                 clicked => { PhotoForm.anchor-here(); }
+            }
+            // At any precision, so an anchor kept from Day can go without switching back.
+            Button {
+                text: "Remove anchor";
+                enabled: PhotoForm.editable && PhotoForm.has-anchor;
+                clicked => { PhotoForm.anchor-removed(); }
             }
         }
         FieldMessage {
@@ -1288,6 +1389,173 @@ component PhotoEditor inherits VerticalLayout {
             enabled: PhotoForm.editable;
             current-index <=> PhotoForm.existing;
             selected => { PhotoForm.existing-chosen(self.current-index); }
+        }
+    }
+}
+
+// One half of the "Thumbnails | Preview table" switch.
+component SwitchButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback clicked();
+    height: 26px;
+    width: label.preferred-width + 20px;
+    border-radius: 4px;
+    background: root.on ? Palette.selection-background
+        : touch.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.clicked(); }
+    label := Text {
+        text: root.text;
+        vertical-alignment: center;
+        color: root.on ? Palette.selection-foreground : Palette.foreground;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The preview table (SPECIFICATION §12.1): every photo's number, files, dates, archive names,
+// status and warnings. Clicking a heading sorts by it (again: the other way); the order of
+// the photos is changed only in the grid. Only the rows near the view are in `rows`; Rust is
+// told where the view is (`viewport`) and supplies them.
+component PreviewTable inherits Rectangle {
+    in property <[TableRow]> rows;
+    in property <length> content-height;
+    in property <int> sort-column;
+    in property <bool> sort-descending;
+    callback viewport(offset: length, height: length);
+    callback pressed(pos: int, control: bool, shift: bool);
+    callback activated(pos: int);
+    callback sort(column: int);
+    // A right-click on a row, at (x, y) in the window.
+    callback context-requested(pos: int, x: length, y: length);
+
+    public function scroll-to(offset: length) {
+        scroll.content-y = -max(0px, min(offset, scroll.content-height - scroll.visible-height));
+    }
+
+    background: Palette.background;
+    border-width: 1px;
+    border-color: Palette.border;
+
+    VerticalLayout {
+        padding: 1px;
+        // The headings move sideways with the rows.
+        Rectangle {
+            height: TableMetrics.header-height;
+            clip: true;
+            background: Palette.alternate-background;
+            Rectangle {
+                x: scroll.content-x;
+                width: TableMetrics.width;
+                for column[i] in TableMetrics.columns: Rectangle {
+                    x: column.x;
+                    width: column.width;
+                    background: heading.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
+                    accessible-role: button;
+                    accessible-label: "Sort by " + column.title;
+                    accessible-action-default => { root.sort(i); }
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 4px;
+                        Text {
+                            text: column.title;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            color: Palette.foreground.with-alpha(0.8);
+                        }
+                        if i == root.sort-column: VerticalLayout {
+                            alignment: center;
+                            Path {
+                                width: 8px;
+                                height: 5px;
+                                viewbox-width: 8;
+                                viewbox-height: 5;
+                                commands: root.sort-descending ? "M 0 0 L 8 0 L 4 5 Z" : "M 0 5 L 8 5 L 4 0 Z";
+                                fill: Palette.foreground.with-alpha(0.7);
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Rectangle {
+                        x: parent.width - 1px;
+                        width: 1px;
+                        background: Palette.border;
+                    }
+                    heading := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.sort(i); }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Palette.border; }
+        scroll := ScrollView {
+            content-width: TableMetrics.width;
+            content-height: max(root.content-height, self.visible-height);
+            changed content-y => { root.viewport(-self.content-y, self.visible-height); }
+            changed visible-height => { root.viewport(-self.content-y, self.visible-height); }
+            init => { root.viewport(-self.content-y, self.visible-height); }
+
+            for row in root.rows: Rectangle {
+                y: row.y;
+                height: row.height;
+                width: TableMetrics.width;
+                background: row.selected ? Palette.selection-background.with-alpha(0.45)
+                    : touch.has-hover ? Palette.foreground.with-alpha(0.05) : transparent;
+                accessible-role: list-item;
+                accessible-label: (row.seq == "–" ? "Not archived" : "Photo " + row.seq) + ", "
+                    + row.status + (row.warnings != "" ? ": " + row.warnings : "");
+                accessible-item-selected: row.selected;
+
+                for cell[c] in [row.seq, row.sources, row.existing, row.new-date, row.destinations,
+                        row.status, row.warnings]: Text {
+                    x: TableMetrics.columns[c].x + 6px;
+                    y: 4px;
+                    width: TableMetrics.columns[c].width - 12px;
+                    height: parent.height - 8px;
+                    text: cell;
+                    overflow: elide;
+                    vertical-alignment: top;
+                    font-weight: c == 0 || c == 5 ? 600 : 400;
+                    color: c == 5 && row.kind == 2 ? Colours.error
+                        : (c == 5 || c == 6) && row.kind == 1 ? Colours.warning
+                        : c == 6 && row.kind == 2 ? Colours.error
+                        : c == 5 && row.kind == 0 ? Colours.ok
+                        : row.kind == 3 ? Palette.foreground.with-alpha(0.5)
+                        : Palette.foreground;
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Palette.border.with-alpha(0.5);
+                }
+                if row.current: Rectangle {
+                    border-width: 2px;
+                    border-color: Palette.accent-background;
+                }
+                touch := TouchArea {
+                    pointer-event(event) => {
+                        if (event.kind != PointerEventKind.down) {
+                            return;
+                        }
+                        if (event.button == PointerEventButton.left) {
+                            root.pressed(row.pos, event.modifiers.control, event.modifiers.shift);
+                        } else if (event.button == PointerEventButton.right) {
+                            root.context-requested(row.pos, self.absolute-position.x + self.mouse-x,
+                                self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                    double-clicked => { root.activated(row.pos); }
+                }
+            }
         }
     }
 }
@@ -1339,6 +1607,15 @@ export component MainWindow inherits Window {
     in property <string> detail-title;
     in property <[DetailRow]> detail-rows;
     in property <[DetailRow]> ignored-rows;
+    // Any selected photo has an anchor (for "Delete anchor").
+    in property <bool> selection-has-anchor;
+
+    // The preview table, shown instead of the grid.
+    in property <bool> table-mode;
+    in property <[TableRow]> table-rows;
+    in property <length> table-height;
+    in property <int> table-sort-column;
+    in property <bool> table-sort-descending;
 
     // Large preview.
     in property <bool> preview-open;
@@ -1349,6 +1626,9 @@ export component MainWindow inherits Window {
 
     // Status bar. exiftool-state: 0 starting, 1 running, 2 failed.
     in property <string> summary: "No event open";
+    // "0 errors · 2 warnings" for the open event; checks-state: 0 none, 1 warnings, 2 errors.
+    in property <string> checks-text;
+    in property <int> checks-state;
     in property <string> save-state;
     in property <string> exiftool-text;
     in property <int> exiftool-state;
@@ -1391,8 +1671,13 @@ export component MainWindow inherits Window {
     // show-photo-menu.
     callback grid-context(index: int, x: length, y: length);
     // Toolbar and menu commands: "exclude", "rotate-right", "rotate-left", "rotate-180",
-    // "rotate-reset", the same with "-all", "undo", "redo", "preview".
+    // "rotate-reset", the same with "-all", "undo", "redo", "preview", "delete-anchor".
     callback command(name: string);
+    // Thumbnails (false) or the preview table (true).
+    callback show-table(on: bool);
+    callback table-viewport(offset: length, height: length);
+    callback table-pressed(pos: int, control: bool, shift: bool);
+    callback table-sort(column: int);
     // Keys for the grid and the preview; returns true if used.
     callback key(text: string, control: bool, shift: bool) -> bool;
     callback preview-close();
@@ -1411,6 +1696,11 @@ export component MainWindow inherits Window {
     // Scrolls the grid so the given offset is at the top.
     public function grid-scroll-to(offset: length) {
         grid.scroll-to(offset);
+    }
+
+    // Scrolls the preview table so the given offset is at the top.
+    public function table-scroll-to(offset: length) {
+        table.scroll-to(offset);
     }
 
     keys := FocusScope {
@@ -1516,6 +1806,17 @@ export component MainWindow inherits Window {
                                 text: "PHOTOS";
                                 vertical-alignment: center;
                             }
+                            Rectangle { width: 8px; }
+                            if root.event-open: SwitchButton {
+                                text: "Thumbnails";
+                                on: !root.table-mode;
+                                clicked => { root.show-table(false); keys.focus(); }
+                            }
+                            if root.event-open: SwitchButton {
+                                text: "Preview table";
+                                on: root.table-mode;
+                                clicked => { root.show-table(true); keys.focus(); }
+                            }
                             Rectangle { horizontal-stretch: 1; }
                             if root.event-open: Text {
                                 text: root.selection-text;
@@ -1573,7 +1874,7 @@ export component MainWindow inherits Window {
                             text: root.photos-message;
                             vertical-alignment: top;
                         }
-                        Rectangle {
+                        photo-area := Rectangle {
                             vertical-stretch: 1;
                             // Shown by the grid's right-click once the tile under the pointer
                             // has been selected (as in Explorer), so not by itself.
@@ -1589,6 +1890,11 @@ export component MainWindow inherits Window {
                                         title: root.exclude-label;
                                         enabled: root.can-edit && root.has-selection;
                                         activated => { root.command("exclude"); }
+                                    }
+                                    MenuItem {
+                                        title: "Delete anchor";
+                                        enabled: root.can-edit && root.selection-has-anchor;
+                                        activated => { root.command("delete-anchor"); }
                                     }
                                     MenuSeparator { }
                                     MenuItem {
@@ -1632,9 +1938,34 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
+                                table := PreviewTable {
+                                    width: 100%;
+                                    height: 100%;
+                                    visible: root.table-mode;
+                                    rows: root.table-rows;
+                                    content-height: root.table-height;
+                                    sort-column: root.table-sort-column;
+                                    sort-descending: root.table-sort-descending;
+                                    viewport(o, h) => { root.table-viewport(o, h); }
+                                    pressed(p, c, s) => {
+                                        keys.focus();
+                                        root.table-pressed(p, c, s);
+                                    }
+                                    activated(p) => { root.grid-activated(p); }
+                                    sort(c) => {
+                                        keys.focus();
+                                        root.table-sort(c);
+                                    }
+                                    context-requested(p, x, y) => {
+                                        keys.focus();
+                                        root.grid-context(p, x - photo-area.absolute-position.x,
+                                            y - photo-area.absolute-position.y);
+                                    }
+                                }
                                 grid := PhotoGrid {
                                     width: 100%;
                                     height: 100%;
+                                    visible: !root.table-mode;
                                     tiles: root.tiles;
                                     count: root.grid-count;
                                     columns: root.grid-columns;
@@ -1736,10 +2067,20 @@ export component MainWindow inherits Window {
                     spacing: 16px;
                     VerticalLayout {
                         horizontal-stretch: 1;
-                        Text {
-                            text: root.event-loading ? "Opening…" : root.summary;
-                            overflow: elide;
-                            color: Palette.foreground.with-alpha(0.75);
+                        HorizontalLayout {
+                            spacing: 0;
+                            Text {
+                                text: root.event-loading ? "Opening…" : root.summary;
+                                overflow: elide;
+                                color: Palette.foreground.with-alpha(0.75);
+                            }
+                            if !root.event-loading && root.checks-text != "": Text {
+                                text: " · " + root.checks-text;
+                                color: root.checks-state == 2 ? Colours.error
+                                    : root.checks-state == 1 ? Colours.warning
+                                    : Palette.foreground.with-alpha(0.75);
+                            }
+                            Rectangle { horizontal-stretch: 1; }
                         }
                         Text {
                             text: root.exiftool-text;

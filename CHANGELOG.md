@@ -53,6 +53,25 @@ Dating, naming and preview.
     and IPTC-IIM. The dialog scrolls when the window is low.
   - The grid's numbers, exclusions and warning marks now come from the calculated preview,
     so a photo left out by the Exclude choice shows as excluded and the others close up.
+- Milestone 3d, the preview:
+  - The preview table, shown instead of the thumbnails with the "Thumbnails | Preview table"
+    switch: each photo's number, source files, existing date and its choice, new date and
+    time, archive file names, status (Ready, Warning, Error, Missing, Left out, Excluded) and
+    warnings. Clicking a heading sorts by it, and again the other way; sorting by number is
+    the grid's order. The order of the photos is changed only in the grid. Clicking a row
+    selects the photo (Ctrl and Shift as in the grid, Shift ranges in the table's order);
+    ↑ ↓ Home End move through the rows; Enter or a double-click opens the large preview.
+  - The status bar counts errors and warnings after the photo counts
+    ("… · 0 errors · 2 warnings"), in red while there are errors and amber while there are
+    warnings. The warnings include those found when grouping (a back with no front).
+  - The archive is checked for a folder or files with the event's names, read in the
+    background when the event opens, when its folder name changes, and on Refresh / F5.
+    Only read: nothing is created.
+  - Suggestions can be chosen with the keyboard: ↓ and ↑ move through them, Enter uses the
+    chosen one, Esc closes them (the maintainer's request, 2026-12-03).
+  - "Remove anchor" in the selected photo panel, and "Delete anchor" in the right-click menu
+    (for all selected photos), work at any precision, as one undo step (the maintainer's
+    request, 2026-12-03).
 - Keep existing (the maintainer's decisions, 2026-12-03): the photo keeps its place in the
   count and its file name uses the calculated date; at export (Phase 4) its date tags are
   not written. A kept date outside the photo's day, month or year at the event's precision
@@ -65,6 +84,8 @@ Dating, naming and preview.
 ### Changed
 
 - The folder-name parser uses the new date types. No behaviour change.
+- The status bar's "N warnings" (photos with grouping warnings, since 0.2.0) is now
+  "N errors · N warnings" from the checks, as SPECIFICATION §12.1 shows it.
 - `pin-project-lite` (used by Slint's dependencies) updated from 0.2.18, which has been
   yanked, to 0.2.19, so `cargo deny` passes.
 
@@ -77,6 +98,9 @@ Dating, naming and preview.
   most 9999 photos), §8.1 (template rules), §8.2 (tabs and line breaks) and §14 (jiff).
 - SPECIFICATION §7.3 and §9 (Keep existing and Exclude), §12.1 (event and selected photo
   panels) and §12.2 (`A`).
+- SPECIFICATION §7.2 (removing anchors at any precision), §9 (with "set file dates", a kept
+  photo's file dates use its kept date), §12.1 (the preview table, the status bar, keyboard
+  suggestions) and §12.2 (keys in the preview table and in suggestions).
 
 ## [0.3.0] - 2026-12-02 (Phase 2)
 

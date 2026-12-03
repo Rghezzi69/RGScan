@@ -148,7 +148,7 @@ Dates are typed as `2009-06-14`, `2009-06` or `2009`, checked as they are typed,
 - Excluded items get no date and no sequence number.
 - **Anchors** (Day and Exact precision only): any item can be given its own date (and optionally a time). Counting restarts from each anchor. Typical use: "first photo from day 3 of the holiday was 16 June".
 - An anchor with a date but no time: if counting has already reached that day, it carries on; if counting is still on an earlier day, the photo gets the anchor's date at the default time; if counting is already past that day, it is an error (the maintainer's decision, 2026-12-03).
-- If the precision is changed to Month, Year or Unknown, anchors are kept but not used, and are shown greyed out with a warning (the maintainer's decision, 2026-12-02).
+- If the precision is changed to Month, Year or Unknown, anchors are kept but not used, and are shown greyed out with a warning (the maintainer's decision, 2026-12-02). They can still be removed at any precision, with "Remove anchor" in the selected-photo panel or "Delete anchor" in the right-click menu (the maintainer's request, 2026-12-03).
 - If an anchor is earlier than the time the counting has already reached, that is an error, and export is blocked until it is fixed.
 - Month and Year placeholders (EXIF needs a full date): Month → 1st of the month at the default time; Year → 1 January at the default time. Counting continues from there. If counting runs past the month or year, that is an error (choose a shorter interval). At Day precision, counting that runs into the next day gets a warning.
 - An event has at most 9999 included photos (four-digit sequence numbers).
@@ -240,7 +240,7 @@ ExifTool writes and reads all metadata. Every exported file gets:
 | Date accuracy note | appended to Description: "Date accuracy: month only" | Only if the user ticks the event's "Add date accuracy note" box (off by default) |
 
 Optional settings (off by default):
-- Set file system dates (`FileModifyDate`, and `FileCreateDate` where the OS supports it) to the capture date.
+- Set file system dates (`FileModifyDate`, and `FileCreateDate` where the OS supports it) to the capture date. A photo whose existing date is kept (§7.3) gets its kept date as its file dates, matching the date in its metadata (the maintainer's decision, 2026-12-03).
 - Also write legacy IPTC-IIM fields (Keywords, ObjectName, Caption-Abstract), as UTF-8.
 
 All other existing metadata in the scan is preserved.
@@ -328,10 +328,12 @@ Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI cra
 
 - **Events list:** scan subfolders, with status icons. Click to open.
 - **Thumbnail grid:** sequence number, a back-present badge (`b`), a rotation badge and an excluded overlay. Drag and drop to reorder, multi-select with Ctrl/Shift.
-- **Preview table:** sequence, source file(s), existing date, new date/time, destination filename(s), status, warning. Sortable for viewing; the order is changed only in the grid.
+- **Preview table:** shown instead of the thumbnails with the "Thumbnails | Preview table" switch. One row per photo: sequence number, source file(s), existing date and its choice, new date/time, destination filename(s), status (Ready, Warning, Error, Missing, Left out, Excluded) and warnings. Clicking a heading sorts by that column, and again the other way; sorting by number is the grid's order. Sorting is for viewing only: the order is changed only in the grid. Rows select as tiles do (Shift ranges follow the table's order), and the selected photo panel shows the selected row.
 - **Large preview:** double-click or Enter. Shows the front with a toggle to the back (`B`) and the enhanced copy (`E`). Uses the arrow keys to move between photos.
 - **Event panel:** the event's fields (§7.1, §9) and its own problems. Text fields are saved shortly after typing stops. Dates, times and a custom interval are checked as they are typed and applied on Enter or when the field is left; the precision, interval and existing-date choice apply when chosen. The event-wide existing-date choice is shown only when some photos have an existing date. Lowering the precision shortens the start date (`2009-06-14` → `2009-06`); raising it keeps the date for the user to complete.
-- **Selected photo panel:** its problems, anchor (date and optional time; greyed out at Month, Year and Unknown precision), existing-date choice (for all selected photos that have an existing date), new date, archive file names, source files and existing date.
+- **Selected photo panel:** its problems, anchor (date and optional time; greyed out at Month, Year and Unknown precision, where "Remove anchor" still works), existing-date choice (for all selected photos that have an existing date), new date, archive file names, source files and existing date.
+- **Suggestions:** while keywords or place names from other events are suggested under a field, ↓ and ↑ move through them, Enter uses the chosen one and Esc closes them; a click also uses one (the maintainer's request, 2026-12-03).
+- **Status bar:** the photo counts, then the errors and warnings from the checks (§8.3, §10.1), in red while there are errors. The archive folder and its files are read in the background when an event opens, when its folder name changes, and on Refresh (F5).
 
 ### 12.2 Keyboard
 
@@ -347,6 +349,8 @@ Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI cra
 | Enter | Large preview (Enter or Esc closes it; ← → move between photos) |
 | B / E | Show back / enhanced in large preview |
 | Ctrl+Z / Ctrl+Y | Undo / redo (project edits) |
+
+In the preview table, ↑ ↓ Home and End move through the rows in the table's order (with Shift to select a range), and ← → and the Ctrl keys that move photos do nothing: photos are moved only in the grid. The other keys work as in the grid.
 
 A right-click on a photo that is not selected selects only that photo, then shows the menu; on a selected photo, the selection is kept (as in Explorer; the maintainer's decision, 2026-12-01). The menu opens only once the grid shows the new selection (the maintainer's request, 2026-12-02).
 

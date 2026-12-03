@@ -19,6 +19,7 @@ mod event_view;
 mod exiftool_service;
 mod exit_reason;
 mod logging;
+mod preview_table;
 mod renderer;
 mod saving;
 mod thumbnails;

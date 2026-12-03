@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use image::RgbImage;
 use jiff::civil::Time;
 use rgscan_core::arrangement::Arrangement;
-use rgscan_core::dates::PartialDate;
+use rgscan_core::dates::{PartialDate, Precision};
 use rgscan_core::dating::{DatingFields, ExistingDateDecision};
 use rgscan_core::event_info::{EventInfo, Vocabulary};
 use rgscan_core::model::PhotoItem;
@@ -27,6 +27,7 @@ use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
 use crate::event_loader::LoadedEvent;
 use crate::event_panel::decision_label;
+use crate::preview_table::{RowData, Status, Table};
 use crate::thumbnails::{PreviewJob, ThumbJob};
 use crate::{DetailRow, Tile};
 
@@ -126,6 +127,14 @@ pub struct EventView {
     /// updated by [`EventView::recalculate`] after every change.
     pub checked: EventPreview,
     rules: Rules,
+    /// The preview table's rows and sort.
+    pub table: Table,
+    /// What the archive already holds, read in the background, and the archive root and
+    /// folder name it was read for; used only while they are still the event's.
+    archive: ArchiveState,
+    archive_for: Option<(String, String)>,
+    /// The archive root and folder last sent to be read.
+    pub archive_requested: Option<(String, String)>,
     pub selection: Selection,
     pub project: ProjectLink,
     /// Generation of the thumbnail and preview jobs for this event.
@@ -177,6 +186,10 @@ impl EventView {
             vocabulary: Vocabulary::default(),
             checked: EventPreview::default(),
             rules,
+            table: Table::default(),
+            archive: ArchiveState::default(),
+            archive_for: None,
+            archive_requested: None,
             selection: Selection::default(),
             project,
             generation,
@@ -227,19 +240,140 @@ impl EventView {
                 }
             })
             .collect();
-        let archive = ArchiveState::default();
-        self.checked = preview(
-            &EventInput {
-                name: &self.info.name,
-                dating: self.arrangement.dating(),
-                default_time: self.rules.default_time,
-                template: self.rules.template.as_ref(),
-                front_versions: self.rules.front_versions,
-                archive_root: &self.rules.archive_root,
-                archive: &archive,
-            },
-            &photos,
-        );
+        let run = |archive: &ArchiveState| {
+            preview(
+                &EventInput {
+                    name: &self.info.name,
+                    dating: self.arrangement.dating(),
+                    default_time: self.rules.default_time,
+                    template: self.rules.template.as_ref(),
+                    front_versions: self.rules.front_versions,
+                    archive_root: &self.rules.archive_root,
+                    archive,
+                },
+                &photos,
+            )
+        };
+        let mut checked = run(&self.archive);
+        // What was read for another folder name (the name or date changed) does not apply.
+        let read_for = (self.rules.archive_root.clone(), checked.names.folder.clone());
+        if self.archive != ArchiveState::default() && self.archive_for.as_ref() != Some(&read_for) {
+            checked = run(&ArchiveState::default());
+        }
+        self.checked = checked;
+        self.table.set_rows(self.table_rows());
+    }
+
+    /// The archive root and folder name whose contents the checks need, if there is an
+    /// archive root.
+    pub fn archive_wanted(&self) -> Option<(String, String)> {
+        let (root, folder) = (&self.rules.archive_root, &self.checked.names.folder);
+        (!root.is_empty() && !folder.is_empty()).then(|| (root.clone(), folder.clone()))
+    }
+
+    /// The archive folder was read. Returns true if that changed the checks.
+    pub fn archive_read(&mut self, read_for: (String, String), state: ArchiveState) -> bool {
+        if self.archive_wanted().as_ref() != Some(&read_for)
+            || (self.archive_for.as_ref() == Some(&read_for) && self.archive == state)
+        {
+            return false;
+        }
+        self.archive = state;
+        self.archive_for = Some(read_for);
+        self.recalculate();
+        true
+    }
+
+    /// The number of errors and of warnings, for the status bar: the checks', and the
+    /// warnings found when the photos were grouped (a back with no front, …).
+    pub fn issue_counts(&self) -> (usize, usize) {
+        let (errors, warnings) = self.checked.counts();
+        let grouping: usize = self.loaded.items.iter().map(|i| i.warnings.len()).sum();
+        (errors, warnings + grouping)
+    }
+
+    /// True if the photo at `pos` has an anchor.
+    pub fn has_anchor(&self, pos: usize) -> bool {
+        self.arrangement.get(pos).is_some_and(|e| e.record.anchor.is_some())
+    }
+
+    /// The preview table's rows, by position.
+    pub fn table_rows(&self) -> Vec<RowData> {
+        (0..self.len())
+            .map(|pos| {
+                let entry = self.arrangement.get(pos).expect("in range");
+                let item = self.item(pos);
+                let sources: Vec<String> = match item {
+                    Some(i) => i.files().map(|(_, f)| f.name.clone()).collect(),
+                    None => vec![format!("{} (missing)", entry.record.file)],
+                };
+                let decision = self.checked.decisions.get(pos).copied().flatten();
+                let existing_date = self.existing_date(pos);
+                let (existing, existing_key) = match existing_date {
+                    Some(d) => (format!("{d} · {}", decision_label(decision)), d.to_string()),
+                    None => (String::new(), String::new()),
+                };
+                let dated = self.checked.dating.items.get(pos);
+                let date = dated.and_then(|i| i.date);
+                let included = self.checked.included(pos);
+                let kept = existing_date.is_some() && decision == Some(ExistingDateDecision::Keep);
+                let new_date = match date {
+                    Some(d) => {
+                        let full = d.when.strftime("%Y-%m-%d %H:%M:%S").to_string();
+                        let value = match d.precision {
+                            Precision::Exact | Precision::Day => full,
+                            _ => format!("{} ({full})", d.date_text()),
+                        };
+                        if kept { format!("{value}, name only") } else { value }
+                    }
+                    None if included
+                        && self.arrangement.dating().precision == Precision::Unknown =>
+                    {
+                        "Undated".into()
+                    }
+                    None => String::new(),
+                };
+                let mut warnings: Vec<String> =
+                    self.checked.issues_of(pos).map(ToString::to_string).collect();
+                warnings.extend(
+                    item.into_iter().flat_map(|i| i.warnings.iter().map(ToString::to_string)),
+                );
+                let error = self.checked.issues_of(pos).any(|i| i.severity() == Severity::Error);
+                let status = if entry.record.excluded {
+                    Status::Excluded
+                } else if !included {
+                    Status::LeftOut
+                } else if error {
+                    Status::Error
+                } else if entry.presence == Presence::Missing {
+                    Status::Missing
+                } else if !warnings.is_empty() {
+                    Status::Warning
+                } else {
+                    Status::Ready
+                };
+                RowData {
+                    pos,
+                    seq: dated.and_then(|i| i.seq),
+                    sources,
+                    existing,
+                    existing_key,
+                    new_date,
+                    new_key: date.map(|d| d.when),
+                    destinations: self
+                        .checked
+                        .names
+                        .items
+                        .get(pos)
+                        .into_iter()
+                        .flatten()
+                        .map(|d| d.name.clone())
+                        .collect(),
+                    status,
+                    warnings,
+                }
+            })
+            .collect()
     }
 
     /// The number of photos that have an existing capture date.
@@ -485,7 +619,7 @@ impl EventView {
         let has_existing = self.existing_date(pos).is_some();
         if let Some(date) = self.checked.dating.items.get(pos).and_then(|i| i.date) {
             let full = date.when.strftime("%Y-%m-%d %H:%M:%S").to_string();
-            let value = if date.precision == rgscan_core::dates::Precision::Exact {
+            let value = if date.precision == Precision::Exact {
                 full
             } else {
                 format!("{} (written as {full})", date.date_text())
@@ -733,5 +867,89 @@ mod tests {
         assert_eq!(view.project_file().dating.unwrap().precision, Precision::Year);
         view.arrangement.undo();
         assert_eq!(view.project_file().dating, Some(dating));
+    }
+
+    /// ROADMAP Phase 3: the preview matches the spec for every precision.
+    #[test]
+    fn the_preview_table_shows_every_precision() {
+        use crate::preview_table::Status;
+        use rgscan_core::dates::{parse_date, parse_time};
+        use rgscan_core::project::reconcile;
+        use rgscan_files::scan::EventFolder;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["FastFoto_0001.jpg", "FastFoto_0001_b.jpg", "FastFoto_0002.jpg"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let folder = EventFolder { name: "2009-06 Trip".into(), path: dir.path().to_path_buf() };
+        let loaded =
+            crate::event_loader::load_event(&folder, true, |_| Err("no ExifTool".into())).unwrap();
+        let (current, present) = current_items(&loaded);
+        let reconciled = reconcile(&[], &current, &present);
+        let info = EventInfo { name: "Trip".into(), ..EventInfo::default() };
+        let link = ProjectLink { can_update: true, ..ProjectLink::default() };
+        let rules = Rules::from_settings(&rgscan_core::settings::Settings::default());
+        let mut view =
+            EventView::new(loaded, reconciled, link, info, DatingFields::default(), rules, 1);
+        let cases = [
+            (
+                Precision::Exact,
+                Some("2009-06-14"),
+                "2009-06-14 14:30:00",
+                "2009-06-14 14:31:00",
+                "2009-06-14",
+            ),
+            (
+                Precision::Day,
+                Some("2009-06-14"),
+                "2009-06-14 12:00:00",
+                "2009-06-14 12:01:00",
+                "2009-06-14",
+            ),
+            (
+                Precision::Month,
+                Some("2009-06"),
+                "2009-06 (2009-06-01 12:00:00)",
+                "2009-06 (2009-06-01 12:01:00)",
+                "2009-06",
+            ),
+            (
+                Precision::Year,
+                Some("2009"),
+                "2009 (2009-01-01 12:00:00)",
+                "2009 (2009-01-01 12:01:00)",
+                "2009",
+            ),
+            (Precision::Unknown, None, "Undated", "Undated", "Undated"),
+        ];
+        for (precision, start, first, second, date) in cases {
+            view.arrangement.set_dating(|d| {
+                d.precision = precision;
+                d.start = start.map(|s| parse_date(s).unwrap());
+                d.start_time = Some(parse_time("14:30").unwrap());
+            });
+            view.recalculate();
+            let rows = view.table_rows();
+            assert_eq!(rows.len(), 2, "{precision:?}");
+            assert_eq!((rows[0].new_date.as_str(), rows[1].new_date.as_str()), (first, second));
+            assert_eq!(rows[0].sources, ["FastFoto_0001.jpg", "FastFoto_0001_b.jpg"]);
+            assert_eq!(
+                rows[0].destinations,
+                [format!("{date} Trip 0001.jpg"), format!("{date} Trip 0001_back.jpg")],
+                "{precision:?}"
+            );
+            assert_eq!(rows[1].destinations, [format!("{date} Trip 0002.jpg")]);
+            assert_eq!((rows[0].status, rows[0].seq), (Status::Ready, Some(1)), "{precision:?}");
+            assert_eq!(view.issue_counts(), (0, 0), "{precision:?}: {:?}", view.checked.issues);
+        }
+        // An excluded photo has no number, date or names, and the next one closes up.
+        view.arrangement.toggle_excluded(&std::collections::BTreeSet::from([0]));
+        view.recalculate();
+        let rows = view.table_rows();
+        assert_eq!(
+            (rows[0].status, rows[0].seq, rows[0].new_date.as_str()),
+            (Status::Excluded, None, "")
+        );
+        assert!(rows[0].destinations.is_empty());
+        assert_eq!(rows[1].seq, Some(1));
     }
 }

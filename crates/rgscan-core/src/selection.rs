@@ -137,6 +137,49 @@ impl Selection {
         Some(to)
     }
 
+    /// A click in a list shown in another order (the sorted preview table): as [`Self::click`],
+    /// but a Shift range runs through `order` (positions, top to bottom).
+    pub fn click_in_order(&mut self, order: &[usize], pos: usize, ctrl: bool, shift: bool) {
+        if !shift {
+            self.click(pos, ctrl, false);
+            return;
+        }
+        let anchor = self.anchor.unwrap_or(pos);
+        let row = |p: usize| order.iter().position(|&o| o == p);
+        let (Some(a), Some(b)) = (row(anchor), row(pos)) else {
+            self.click(pos, ctrl, false);
+            return;
+        };
+        if !ctrl {
+            self.selected.clear();
+        }
+        self.selected.extend(order[a.min(b)..=a.max(b)].iter().copied());
+        self.anchor = Some(anchor);
+        self.current = Some(pos);
+    }
+
+    /// Up, Down, Home or End in a list shown in `order`; Left and Right do nothing. With
+    /// `extend` (Shift), the selection becomes the range from the anchor. Returns the new
+    /// current item.
+    pub fn move_in_order(&mut self, order: &[usize], mv: Move, extend: bool) -> Option<usize> {
+        let last = order.len().checked_sub(1)?;
+        let row = self.current.and_then(|c| order.iter().position(|&o| o == c));
+        let to = match (row, mv) {
+            (_, Move::Left | Move::Right) => return None,
+            (None, _) | (_, Move::First) => 0,
+            (_, Move::Last) => last,
+            (Some(r), Move::Up) => r.saturating_sub(1),
+            (Some(r), Move::Down) => (r + 1).min(last),
+        };
+        let pos = order[to];
+        if extend {
+            self.click_in_order(order, pos, false, true);
+        } else {
+            self.select_only(pos);
+        }
+        Some(pos)
+    }
+
     /// Replaces the selection after the items moved (the caller maps the old positions to the
     /// new ones).
     pub fn remap(&mut self, map: impl Fn(usize) -> Option<usize>) {
@@ -206,6 +249,27 @@ mod tests {
         assert_eq!(s.move_current(Move::Last, 4, 10, false), Some(9));
         assert_eq!(sel(&s), [9]);
         assert_eq!(s.move_current(Move::Right, 4, 0, false), None);
+    }
+
+    #[test]
+    fn a_sorted_list_selects_ranges_in_its_own_order() {
+        let order = [4, 0, 3, 1, 2];
+        let mut s = Selection::default();
+        s.click_in_order(&order, 0, false, false);
+        s.click_in_order(&order, 1, false, true);
+        assert_eq!(sel(&s), [0, 1, 3], "rows 0, 3 and 1 lie between, in the list's order");
+        s.click_in_order(&order, 2, true, false);
+        assert_eq!(sel(&s), [0, 1, 2, 3]);
+        assert_eq!(s.move_in_order(&order, Move::Up, false), Some(1));
+        assert_eq!(sel(&s), [1]);
+        assert_eq!(s.move_in_order(&order, Move::Up, true), Some(3));
+        assert_eq!(sel(&s), [1, 3]);
+        assert_eq!(s.move_in_order(&order, Move::First, false), Some(4));
+        assert_eq!(s.move_in_order(&order, Move::Up, false), Some(4), "already at the top");
+        assert_eq!(s.move_in_order(&order, Move::Last, false), Some(2));
+        assert_eq!(s.move_in_order(&order, Move::Down, false), Some(2), "already at the bottom");
+        assert_eq!(s.move_in_order(&order, Move::Left, false), None);
+        assert_eq!(s.move_in_order(&[], Move::Down, false), None);
     }
 
     #[test]

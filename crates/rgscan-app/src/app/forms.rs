@@ -62,6 +62,7 @@ impl App {
         photo.on_anchor_edited(|| with_app(App::anchor_edited));
         photo.on_anchor_committed(|| with_app(App::commit_anchor));
         photo.on_anchor_here(|| with_app(App::anchor_here));
+        photo.on_anchor_removed(|| with_app(App::remove_anchor));
         photo.on_existing_chosen(|i| with_app(move |app| app.photo_existing(i)));
         let settings = window.global::<SettingsForm>();
         settings.set_interval_labels(strings(interval_labels()));
@@ -142,6 +143,7 @@ impl App {
         f.set_shown(true);
         f.set_editable(view.project.can_update);
         f.set_anchors_used(dating.precision.uses_anchors());
+        f.set_has_anchor(record.anchor.is_some());
         if self.drafts.anchor.is_none() {
             f.set_anchor_date(record.anchor.map(|a| a.date.to_string()).unwrap_or_default().into());
             f.set_anchor_time(time_text(record.anchor.and_then(|a| a.time)).into());
@@ -391,6 +393,15 @@ impl App {
         self.drafts.anchor = None;
         let anchor = anchor_at(&date);
         self.edit(|a, _| a.set_anchor(pos, Some(anchor)));
+    }
+
+    /// "Remove anchor": the current photo's anchor goes, at any precision (the maintainer's
+    /// request, 2026-12-03), and anything typed for it is dropped.
+    fn remove_anchor(&mut self) {
+        let Some(pos) = self.view.as_ref().and_then(|v| v.selection.current()) else { return };
+        self.drafts.anchor = None;
+        self.edit(|a, _| a.remove_anchors(&BTreeSet::from([pos])));
+        self.refresh_grid();
     }
 
     /// The existing-date choice for the selected photos that have an existing date.

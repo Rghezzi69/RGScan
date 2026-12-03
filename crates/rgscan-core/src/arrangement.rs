@@ -175,6 +175,18 @@ impl Arrangement {
         })
     }
 
+    /// Removes the anchors of the selected entries, as one undo step. Works at any precision
+    /// (the maintainer's request, 2026-12-03). Returns false if none had an anchor.
+    pub fn remove_anchors(&mut self, selected: &BTreeSet<usize>) -> bool {
+        self.edit(|entries, visible| {
+            for &pos in selected {
+                if let Some(&i) = visible.get(pos) {
+                    entries[i].record.anchor = None;
+                }
+            }
+        })
+    }
+
     /// Sets the selected entries' own existing-date decision, or clears it (`None`) so the
     /// event's applies.
     pub fn set_existing_date(
@@ -480,6 +492,21 @@ mod tests {
         assert_eq!(records[2].anchor, Some(anchor));
         assert_eq!(records[3].existing_date, Some(ExistingDateDecision::Keep));
         assert_eq!(records[1].file, "h");
+    }
+
+    #[test]
+    fn anchors_of_several_photos_are_removed_in_one_step() {
+        use crate::dates::parse_day;
+        let mut a = arrangement(&["1", "2", "3"]);
+        let anchor = Anchor { date: parse_day("2009-06-16").unwrap(), time: None };
+        assert!(a.set_anchor(0, Some(anchor)));
+        assert!(a.set_anchor(2, Some(anchor)));
+        assert!(!a.remove_anchors(&set(&[1])), "no anchor there: not a step");
+        assert!(a.remove_anchors(&set(&[0, 1, 2])));
+        assert!(a.iter().all(|e| e.record.anchor.is_none()));
+        assert!(a.undo());
+        assert_eq!(a.get(0).unwrap().record.anchor, Some(anchor));
+        assert_eq!(a.get(2).unwrap().record.anchor, Some(anchor));
     }
 
     #[test]

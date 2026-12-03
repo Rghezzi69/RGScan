@@ -22,6 +22,8 @@ use rgscan_core::paths::CASE_INSENSITIVE;
 use rgscan_core::project::reconcile;
 use rgscan_core::selection::Move;
 use rgscan_core::settings::Settings;
+use rgscan_core::validate::ArchiveState;
+use rgscan_files::archive::read_archive_folder;
 use rgscan_files::project_store::ProjectStore;
 use rgscan_files::roots::{Roots, validate_roots};
 use rgscan_files::scan::{EventFolder, RootListing, list_scans_root};
@@ -132,6 +134,10 @@ pub struct App {
     text_timer: slint::Timer,
     /// Dates and times typed and not applied yet.
     drafts: forms::Drafts,
+    /// The preview table is shown instead of the grid.
+    table_mode: bool,
+    /// The preview table's last reported view height.
+    table_view_height: f32,
 }
 
 /// What `main` hands to the app.
@@ -242,6 +248,8 @@ impl App {
             menu_timer: slint::Timer::default(),
             text_timer: slint::Timer::default(),
             drafts: forms::Drafts::default(),
+            table_mode: false,
+            table_view_height: 0.0,
         };
         APP.with(|a| *a.borrow_mut() = Some(Rc::new(RefCell::new(app))));
 
@@ -285,6 +293,10 @@ impl App {
         });
         window.on_preview_close(|| with_app(App::close_preview));
         window.on_preview_step(|d| with_app(move |app| app.preview_step(d)));
+        window.on_show_table(|on| with_app(move |app| app.show_table(on)));
+        window.on_table_viewport(|o, h| with_app(move |app| app.table_viewport(o, h)));
+        window.on_table_pressed(|p, c, s| with_app(move |app| app.table_pressed(p, c, s)));
+        window.on_table_sort(|c| with_app(move |app| app.table_sort(c)));
         App::install_forms(window);
 
         with_app(|app| {
@@ -402,6 +414,11 @@ impl App {
     fn refresh_events(&mut self) {
         let Some(w) = self.window.upgrade() else { return };
         self.retry_saves();
+        // The archive may have changed outside RGScan: read the event's folder again.
+        if let Some(view) = self.view.as_mut() {
+            view.archive_requested = None;
+        }
+        self.check_archive();
         self.listing += 1;
         let generation = self.listing;
         let Some(root) = self.settings.scans_root.clone() else {
@@ -524,6 +541,9 @@ impl App {
         w.set_photos_message("Open an event to see its photos.".into());
         w.set_event_problem("".into());
         w.set_summary("No event open".into());
+        w.set_checks_text("".into());
+        w.set_table_rows(ModelRc::default());
+        w.set_table_height(0.0);
         w.set_save_state("".into());
     }
 
@@ -634,6 +654,7 @@ impl App {
                 w.set_ignored_rows(detail_rows(Vec::new()));
                 w.set_photos_message(message.into());
                 w.set_summary("The event could not be opened".into());
+                w.set_checks_text("".into());
                 return;
             }
         };
@@ -708,6 +729,7 @@ impl App {
         // The grid reports its size only when it changes, so a newly opened event starts
         // from the size it has now (at the top, where it is scrolled to below).
         view.set_viewport(0.0, self.grid_size.0, self.grid_size.1);
+        view.table.set_viewport(0.0, self.table_view_height);
         w.set_photos_message(
             if view.len() == 0 { "This folder has no JPEG, TIFF or PNG scans." } else { "" }.into(),
         );
@@ -715,6 +737,7 @@ impl App {
         self.drafts = forms::Drafts::default();
         self.show_event_form();
         w.invoke_grid_scroll_to(0.0);
+        w.invoke_table_scroll_to(0.0);
         self.refresh_grid();
         self.request_thumbs();
         if let Some(v) = &self.view {
@@ -757,11 +780,103 @@ impl App {
                 excluded,
                 missing,
                 ignored: view.loaded.ignored.len(),
-                warnings: items.iter().filter(|i| !i.warnings.is_empty()).count(),
             })
             .into(),
         );
+        let (errors, warnings) = view.issue_counts();
+        w.set_checks_text(checks_text(errors, warnings).into());
+        w.set_checks_state(if errors > 0 { 2 } else { i32::from(warnings > 0) });
+        let selection_has_anchor = view.selection.selected().iter().any(|&p| view.has_anchor(p));
+        w.set_selection_has_anchor(selection_has_anchor);
         self.show_checks();
+        self.refresh_table();
+        self.check_archive();
+    }
+
+    /// Thumbnails or the preview table.
+    fn show_table(&mut self, on: bool) {
+        let Some(w) = self.window.upgrade() else { return };
+        self.table_mode = on;
+        w.set_table_mode(on);
+        self.refresh_table();
+        self.scroll_to_current();
+    }
+
+    /// Updates the preview table's rows near the view, if it is shown.
+    fn refresh_table(&self) {
+        if !self.table_mode {
+            return;
+        }
+        let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_ref()) else { return };
+        let rows = view.table.window_rows(|p| view.selection.contains(p), view.selection.current());
+        w.set_table_rows(ModelRc::new(VecModel::from(rows)));
+        w.set_table_height(view.table.content_height());
+        let (column, descending) = view.table.sort();
+        w.set_table_sort_column(column);
+        w.set_table_sort_descending(descending);
+    }
+
+    fn table_viewport(&mut self, offset: f32, height: f32) {
+        self.table_view_height = height;
+        let Some(view) = self.view.as_mut() else { return };
+        view.table.set_viewport(offset, height);
+        self.refresh_table();
+    }
+
+    /// A click on a row: selects as in the grid, with Shift ranges in the table's order.
+    fn table_pressed(&mut self, pos: i32, control: bool, shift: bool) {
+        let Some(view) = self.view.as_mut() else { return };
+        let Ok(pos) = usize::try_from(pos) else { return };
+        if pos >= view.len() {
+            return;
+        }
+        let order = view.table.order().to_vec();
+        view.selection.click_in_order(&order, pos, control, shift);
+        self.refresh_grid();
+    }
+
+    fn table_sort(&mut self, column: i32) {
+        let Some(view) = self.view.as_mut() else { return };
+        let Some(column) = crate::preview_table::Column::at(column) else { return };
+        view.table.sort_by(column);
+        self.refresh_table();
+        self.scroll_to_current();
+    }
+
+    /// Reads in the background what the archive already holds under the event's folder name,
+    /// when that name (or the archive root) is not the one last read. F5 reads it again.
+    fn check_archive(&mut self) {
+        let Some(view) = self.view.as_mut() else { return };
+        let Some(wanted) = view.archive_wanted() else { return };
+        if view.archive_requested.as_ref() == Some(&wanted) {
+            return;
+        }
+        view.archive_requested = Some(wanted.clone());
+        let generation = view.generation;
+        thread::spawn(move || {
+            let result = read_archive_folder(Path::new(&wanted.0), &wanted.1);
+            post(move |app| app.archive_checked(generation, wanted, result));
+        });
+    }
+
+    fn archive_checked(
+        &mut self,
+        generation: u64,
+        read_for: (String, String),
+        result: std::io::Result<ArchiveState>,
+    ) {
+        let Some(view) = self.view.as_mut() else { return };
+        if view.generation != generation {
+            return;
+        }
+        match result {
+            Ok(state) => {
+                if view.archive_read(read_for, state) {
+                    self.refresh_grid();
+                }
+            }
+            Err(e) => tracing::warn!("could not read the archive folder {}: {e}", read_for.1),
+        }
     }
 
     fn request_thumbs(&self) {
@@ -804,7 +919,12 @@ impl App {
 
     fn scroll_to_current(&self) {
         let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_ref()) else { return };
-        if let Some(offset) = view.selection.current().and_then(|p| view.scroll_for(p)) {
+        let current = view.selection.current();
+        if self.table_mode {
+            if let Some(offset) = current.and_then(|p| view.table.scroll_for(p)) {
+                w.invoke_table_scroll_to(offset);
+            }
+        } else if let Some(offset) = current.and_then(|p| view.scroll_for(p)) {
             w.invoke_grid_scroll_to(offset);
         }
     }
@@ -1064,6 +1184,12 @@ impl App {
                     self.open_preview(pos);
                 }
             }
+            "delete-anchor" => {
+                self.drafts.anchor = None;
+                self.edit(|a, sel| a.remove_anchors(sel));
+                // An anchor being typed is dropped too.
+                self.refresh_grid();
+            }
             other => tracing::warn!("unknown command {other}"),
         }
     }
@@ -1129,6 +1255,21 @@ impl App {
         } else {
             None
         };
+        if let Some(mv) = mv
+            && self.table_mode
+        {
+            // The table is for viewing: the order is changed only in the grid.
+            if control {
+                return false;
+            }
+            let order = view.table.order().to_vec();
+            if view.selection.move_in_order(&order, mv, shift).is_none() {
+                return false;
+            }
+            self.refresh_grid();
+            self.scroll_to_current();
+            return true;
+        }
         if let Some(mv) = mv {
             if control {
                 match mv {
@@ -1478,7 +1619,6 @@ struct Counts {
     excluded: usize,
     missing: usize,
     ignored: usize,
-    warnings: usize,
 }
 
 fn summary_text(c: &Counts) -> String {
@@ -1492,8 +1632,12 @@ fn summary_text(c: &Counts) -> String {
         parts.push(format!("{} missing", c.missing));
     }
     parts.push(format!("{} ignored", c.ignored));
-    parts.push(plural(c.warnings, "warning", "warnings"));
     parts.join(" · ")
+}
+
+/// The errors and warnings, shown after the summary (SPECIFICATION §12.1).
+fn checks_text(errors: usize, warnings: usize) -> String {
+    format!("{} · {}", plural(errors, "error", "errors"), plural(warnings, "warning", "warnings"))
 }
 
 /// Up to five names, then how many more.
@@ -1543,23 +1687,17 @@ mod tests {
     /// in "N missing".
     #[test]
     fn missing_photos_are_counted_only_as_missing() {
-        let c = Counts {
-            photos: 10,
-            backs: 1,
-            enhanced: 0,
-            excluded: 2,
-            missing: 3,
-            ignored: 0,
-            warnings: 1,
-        };
+        let c = Counts { photos: 10, backs: 1, enhanced: 0, excluded: 2, missing: 3, ignored: 0 };
+        // The status bar shows the summary, then the errors and warnings.
+        let bar = |c: &Counts| format!("{} · {}", summary_text(c), checks_text(0, 1));
         assert_eq!(
-            summary_text(&c),
-            "10 photos · 1 back · 0 enhanced · 2 excluded · 3 missing · 0 ignored · 1 warning"
+            bar(&c),
+            "10 photos · 1 back · 0 enhanced · 2 excluded · 3 missing · 0 ignored · 0 errors · 1 warning"
         );
         let none_missing = Counts { photos: 1, missing: 0, ..c };
         assert_eq!(
-            summary_text(&none_missing),
-            "1 photo · 1 back · 0 enhanced · 2 excluded · 0 ignored · 1 warning"
+            bar(&none_missing),
+            "1 photo · 1 back · 0 enhanced · 2 excluded · 0 ignored · 0 errors · 1 warning"
         );
     }
 
