@@ -17,7 +17,7 @@ use std::thread;
 
 use rgscan_core::arrangement::{Arrangement, Side};
 use rgscan_core::dating::DatingFields;
-use rgscan_core::event_info::EventInfo;
+use rgscan_core::event_info::{EventInfo, Vocabulary};
 use rgscan_core::paths::CASE_INSENSITIVE;
 use rgscan_core::project::reconcile;
 use rgscan_core::selection::Move;
@@ -33,9 +33,11 @@ use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 
 use crate::event_loader::{LoadedEvent, load_event};
 use crate::event_view::{
-    EventView, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED, ROLE_FRONT, current_items,
+    EventView, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED, ROLE_FRONT, Rules, current_items,
 };
 use crate::exiftool_service::{ExifToolService, Status};
+
+mod forms;
 use crate::exit_reason;
 use crate::renderer;
 use crate::saving::{
@@ -86,6 +88,8 @@ pub struct Opened {
     /// file, or it is a version 1 file).
     event: Option<EventInfo>,
     dating: Option<DatingFields>,
+    /// The keywords and place names of the other events.
+    vocabulary: Vocabulary,
     /// The project files could not be listed.
     index_problem: Option<String>,
 }
@@ -124,6 +128,10 @@ pub struct App {
     menu_seq: u64,
     menu_pending: Option<u64>,
     menu_timer: slint::Timer,
+    /// Saves typed text once typing stops ([`forms::TEXT_SAVE_DELAY`]).
+    text_timer: slint::Timer,
+    /// Dates and times typed and not applied yet.
+    drafts: forms::Drafts,
 }
 
 /// What `main` hands to the app.
@@ -232,6 +240,8 @@ impl App {
             menu_seq: 0,
             menu_pending: None,
             menu_timer: slint::Timer::default(),
+            text_timer: slint::Timer::default(),
+            drafts: forms::Drafts::default(),
         };
         APP.with(|a| *a.borrow_mut() = Some(Rc::new(RefCell::new(app))));
 
@@ -275,6 +285,7 @@ impl App {
         });
         window.on_preview_close(|| with_app(App::close_preview));
         window.on_preview_step(|d| with_app(move |app| app.preview_step(d)));
+        App::install_forms(window);
 
         with_app(|app| {
             app.show_notices();
@@ -494,6 +505,7 @@ impl App {
 
     fn close_event(&mut self) {
         let Some(w) = self.window.upgrade() else { return };
+        self.flush_edits();
         self.open = None;
         self.opening += 1;
         self.view = None;
@@ -522,6 +534,8 @@ impl App {
             return;
         };
         let Some(reader) = self.exiftool.as_ref().map(ExifToolService::reader) else { return };
+        // What was typed for the event being left is applied and saved first.
+        self.flush_edits();
         w.set_selected_event(index);
         w.set_event_loading(true);
         w.set_preview_open(false);
@@ -580,7 +594,24 @@ impl App {
                     existed = true;
                 }
                 let reconciled = reconcile(&saved, &current, &present);
-                Opened { loaded, reconciled, project, existed, index_problem, event, dating }
+                let this = folder_key(&folder.name);
+                let vocabulary = Vocabulary::gather(
+                    index
+                        .projects
+                        .iter()
+                        .filter(|(_, p)| folder_key(&p.source.folder) != this)
+                        .filter_map(|(_, p)| p.event.as_ref()),
+                );
+                Opened {
+                    loaded,
+                    reconciled,
+                    project,
+                    existed,
+                    index_problem,
+                    event,
+                    dating,
+                    vocabulary,
+                }
             });
             post(move |app| app.event_loaded(generation, result));
         });
@@ -606,7 +637,16 @@ impl App {
                 return;
             }
         };
-        let Opened { loaded, reconciled, project, existed, index_problem, event, dating } = opened;
+        let Opened {
+            loaded,
+            reconciled,
+            project,
+            existed,
+            index_problem,
+            event,
+            dating,
+            vocabulary,
+        } = opened;
         // A new event, or a version 1 project file: from the folder name and the settings.
         let info = event.unwrap_or_else(|| EventInfo::suggested(&loaded.suggestion));
         let dating = dating.unwrap_or_else(|| {
@@ -642,14 +682,12 @@ impl App {
                     label: e.reason.to_string().into(),
                     value: e.name.as_str().into(),
                     warning: false,
+                    error: false,
                 })
                 .collect(),
         ));
         w.set_event_open(true);
         w.set_event_folder(loaded.folder.name.as_str().into());
-        w.set_event_name(info.name.as_str().into());
-        w.set_event_date(dating.start.map(|d| d.to_string()).unwrap_or_default().into());
-        w.set_event_precision(dating.precision.label().into());
         w.set_event_problem(loaded.metadata_problem.clone().unwrap_or_default().into());
         w.set_can_edit(project.can_update);
         let unsaved = self.pending.has_failed(&loaded.folder.path);
@@ -664,7 +702,9 @@ impl App {
             .into(),
         );
 
-        let mut view = EventView::new(loaded, reconciled, project, info, dating, generation);
+        let rules = Rules::from_settings(&self.settings);
+        let mut view = EventView::new(loaded, reconciled, project, info, dating, rules, generation);
+        view.vocabulary = vocabulary;
         // The grid reports its size only when it changes, so a newly opened event starts
         // from the size it has now (at the top, where it is scrolled to below).
         view.set_viewport(0.0, self.grid_size.0, self.grid_size.1);
@@ -672,6 +712,8 @@ impl App {
             if view.len() == 0 { "This folder has no JPEG, TIFF or PNG scans." } else { "" }.into(),
         );
         self.view = Some(view);
+        self.drafts = forms::Drafts::default();
+        self.show_event_form();
         w.invoke_grid_scroll_to(0.0);
         self.refresh_grid();
         self.request_thumbs();
@@ -699,7 +741,8 @@ impl App {
         w.set_detail_rows(detail_rows(rows));
 
         let entries: Vec<_> = view.arrangement.iter().collect();
-        let excluded = entries.iter().filter(|e| e.record.excluded).count();
+        // Excluded in the grid, or by the existing-date choice.
+        let excluded = (0..view.len()).filter(|&p| !view.checked.included(p)).count();
         let missing = entries
             .iter()
             .filter(|e| e.presence == rgscan_core::project::Presence::Missing)
@@ -718,6 +761,7 @@ impl App {
             })
             .into(),
         );
+        self.show_checks();
     }
 
     fn request_thumbs(&self) {
@@ -840,6 +884,7 @@ impl App {
             return;
         }
         view.arrangement_changed();
+        view.recalculate();
         let positions = view.arrangement.positions();
         view.selection.remap(|p| old_keys.get(p).and_then(|k| positions.get(k).copied()));
         self.refresh_grid();
@@ -962,6 +1007,8 @@ impl App {
 
     /// The window's close button: asks first while changes are unsaved.
     fn close_requested(&mut self) -> slint::CloseRequestResponse {
+        // Typed text is saved now; saves on their way finish before RGScan exits.
+        self.flush_edits();
         let unsaved = self.pending.unsaved();
         if unsaved.is_empty() {
             return slint::CloseRequestResponse::HideWindow;
@@ -1004,8 +1051,14 @@ impl App {
             "rotate-left" => self.edit(rotate(Some(-1))),
             "rotate-180" => self.edit(rotate(Some(2))),
             "rotate-reset" => self.edit(rotate(None)),
-            "undo" => self.edit(|a, _| a.undo()),
-            "redo" => self.edit(|a, _| a.redo()),
+            "undo" => {
+                self.edit(|a, _| a.undo());
+                self.show_dating_fields();
+            }
+            "redo" => {
+                self.edit(|a, _| a.redo());
+                self.show_dating_fields();
+            }
             "preview" => {
                 if let Some(pos) = self.view.as_ref().and_then(|v| v.selection.current()) {
                     self.open_preview(pos);
@@ -1090,6 +1143,10 @@ impl App {
                 self.refresh_grid();
                 self.scroll_to_current();
             }
+            return true;
+        }
+        if !control && !shift && letter == "a" {
+            self.anchor_here();
             return true;
         }
         if control && letter == "a" {
@@ -1212,6 +1269,7 @@ impl App {
         w.set_dialog_archive(text(&self.settings.archive_root).into());
         w.set_dialog_exiftool(text(&self.settings.exiftool_path).into());
         w.set_dialog_grouping(self.settings.group_suffixes);
+        self.show_settings_form();
         w.set_dialog_problem("".into());
         w.set_dialog_valid(false);
         w.set_dialog_open(true);
@@ -1277,6 +1335,9 @@ impl App {
     fn dialog_ok(&mut self) {
         let (Some(w), Some(inputs)) = (self.window.upgrade(), self.inputs()) else { return };
         let Some((scans, archive, exiftool, roots)) = self.validated.clone() else { return };
+        if !w.get_dialog_first_run() && !w.global::<crate::SettingsForm>().get_valid() {
+            return;
+        }
         if inputs != (scans, archive, exiftool.clone()) {
             self.validate();
             return;
@@ -1297,6 +1358,14 @@ impl App {
             self.settings.exiftool_path,
             self.settings.group_suffixes
         );
+        if self.take_settings_form() {
+            tracing::info!(
+                "settings: default time {}, template {:?}, front versions {:?}",
+                self.settings.default_time,
+                self.settings.template,
+                self.settings.front_versions
+            );
+        }
         self.guard.set_root(self.settings.scans_root.clone());
         if self.can_save {
             let _ = self.saver.send(self.settings.clone());

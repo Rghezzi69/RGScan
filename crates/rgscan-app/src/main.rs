@@ -14,6 +14,7 @@
 
 mod app;
 mod event_loader;
+mod event_panel;
 mod event_view;
 mod exiftool_service;
 mod exit_reason;

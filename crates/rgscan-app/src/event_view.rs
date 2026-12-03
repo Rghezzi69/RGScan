@@ -9,18 +9,24 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use image::RgbImage;
+use jiff::civil::Time;
 use rgscan_core::arrangement::Arrangement;
-use rgscan_core::dating::DatingFields;
-use rgscan_core::event_info::EventInfo;
+use rgscan_core::dates::PartialDate;
+use rgscan_core::dating::{DatingFields, ExistingDateDecision};
+use rgscan_core::event_info::{EventInfo, Vocabulary};
 use rgscan_core::model::PhotoItem;
+use rgscan_core::naming::{FrontVersions, NamingItem, Template, TemplateError};
+use rgscan_core::preview::{EventInput, EventPreview, PhotoInput, preview};
 use rgscan_core::project::{
     CurrentItem, FingerprintEntry, PROJECT_SCHEMA_VERSION, Presence, ProjectFile, Reconciled,
     Rotation, Source,
 };
 use rgscan_core::selection::Selection;
+use rgscan_core::validate::{ArchiveState, Severity};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
 use crate::event_loader::LoadedEvent;
+use crate::event_panel::decision_label;
 use crate::thumbnails::{PreviewJob, ThumbJob};
 use crate::{DetailRow, Tile};
 
@@ -85,11 +91,41 @@ pub struct Preview {
     pub role: u8,
 }
 
+/// The settings that date and name an event's photos.
+#[derive(Debug, Clone)]
+pub struct Rules {
+    pub default_time: Time,
+    pub template: Result<Template, TemplateError>,
+    pub front_versions: FrontVersions,
+    pub archive_root: String,
+}
+
+impl Rules {
+    pub fn from_settings(s: &rgscan_core::settings::Settings) -> Self {
+        Self {
+            default_time: s.default_time,
+            template: Template::parse(&s.template),
+            front_versions: s.front_versions,
+            archive_root: s
+                .archive_root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+
 pub struct EventView {
     pub loaded: LoadedEvent,
     pub arrangement: Arrangement,
     /// The event's name, description, keywords and place.
     pub info: EventInfo,
+    /// The keywords and place names of the other events, to suggest.
+    pub vocabulary: Vocabulary,
+    /// The numbers, dates, names and issues worked out from the arrangement and the rules;
+    /// updated by [`EventView::recalculate`] after every change.
+    pub checked: EventPreview,
+    rules: Rules,
     pub selection: Selection,
     pub project: ProjectLink,
     /// Generation of the thumbnail and preview jobs for this event.
@@ -130,6 +166,7 @@ impl EventView {
         project: ProjectLink,
         info: EventInfo,
         dating: DatingFields,
+        rules: Rules,
         generation: u64,
     ) -> Self {
         let arrangement = Arrangement::new(reconciled.entries, dating);
@@ -137,6 +174,9 @@ impl EventView {
             loaded,
             arrangement,
             info,
+            vocabulary: Vocabulary::default(),
+            checked: EventPreview::default(),
+            rules,
             selection: Selection::default(),
             project,
             generation,
@@ -152,7 +192,59 @@ impl EventView {
         if !view.arrangement.is_empty() {
             view.selection.select_only(0);
         }
+        view.recalculate();
         view
+    }
+
+    /// New settings from the Settings dialog.
+    pub fn set_rules(&mut self, rules: Rules) {
+        self.rules = rules;
+        self.recalculate();
+    }
+
+    /// The date part of the capture date already in the photo at `pos`, if any.
+    pub fn existing_date(&self, pos: usize) -> Option<PartialDate> {
+        let item = self.item(pos)?;
+        Some(self.loaded.metadata_of(&item.main_file().name)?.existing_date()?.value.date)
+    }
+
+    /// Works out the numbers, dates, names and issues again. Call after any change.
+    pub fn recalculate(&mut self) {
+        let photos: Vec<PhotoInput> = (0..self.len())
+            .map(|pos| {
+                let record = &self.arrangement.get(pos).expect("in range").record;
+                let files = self.item(pos).map_or_else(NamingItem::default, |i| NamingItem {
+                    front: i.front.as_ref().map(|f| f.name.clone()),
+                    enhanced: i.enhanced.as_ref().map(|f| f.name.clone()),
+                    back: i.back.as_ref().map(|f| f.name.clone()),
+                });
+                PhotoInput {
+                    excluded: record.excluded,
+                    anchor: record.anchor,
+                    decision: record.existing_date,
+                    existing: self.existing_date(pos),
+                    files,
+                }
+            })
+            .collect();
+        let archive = ArchiveState::default();
+        self.checked = preview(
+            &EventInput {
+                name: &self.info.name,
+                dating: self.arrangement.dating(),
+                default_time: self.rules.default_time,
+                template: self.rules.template.as_ref(),
+                front_versions: self.rules.front_versions,
+                archive_root: &self.rules.archive_root,
+                archive: &archive,
+            },
+            &photos,
+        );
+    }
+
+    /// The number of photos that have an existing capture date.
+    pub fn existing_date_count(&self) -> usize {
+        (0..self.len()).filter(|&p| self.existing_date(p).is_some()).count()
     }
 
     pub fn len(&self) -> usize {
@@ -296,7 +388,7 @@ impl EventView {
     }
 
     pub fn tiles(&mut self) -> Vec<Tile> {
-        let numbers = self.arrangement.sequence_numbers();
+        let numbers = self.checked.sequence_numbers();
         let range = self.visible_range();
         let mut tiles = Vec::with_capacity(range.len());
         for pos in range {
@@ -305,7 +397,8 @@ impl EventView {
             let missing = entry.presence == Presence::Missing;
             let item = self.item(pos);
             let back = item.is_some_and(|i| i.back.is_some() && i.front.is_some());
-            let warning = item.is_some_and(|i| !i.warnings.is_empty());
+            let warning = item.is_some_and(|i| !i.warnings.is_empty())
+                || self.checked.issues_of(pos).next().is_some();
             let failed = self.failed.contains(&record.file);
             let thumb = self.thumbs.get_mut(&record.file);
             let (thumb, has_thumb, blurry) = match thumb {
@@ -317,8 +410,14 @@ impl EventView {
                 thumb,
                 has_thumb,
                 blurry,
-                label: numbers[pos].map(|n| format!("{n:04}")).unwrap_or_default().into(),
-                excluded: record.excluded,
+                label: numbers
+                    .get(pos)
+                    .copied()
+                    .flatten()
+                    .map(|n| format!("{n:04}"))
+                    .unwrap_or_default()
+                    .into(),
+                excluded: !self.checked.included(pos),
                 missing,
                 failed,
                 selected: self.selection.contains(pos),
@@ -358,18 +457,53 @@ impl EventView {
             label: label.into(),
             value: value.into(),
             warning,
+            error: false,
         };
         let Some(pos) = self.selection.current() else {
             return ("Nothing selected".into(), Vec::new());
         };
         let Some(entry) = self.arrangement.get(pos) else { return (String::new(), Vec::new()) };
-        let numbers = self.arrangement.sequence_numbers();
-        let title = match (self.selection.len(), numbers[pos]) {
+        let numbers = self.checked.sequence_numbers();
+        let seq = numbers.get(pos).copied().flatten();
+        let title = match (self.selection.len(), seq) {
             (n, _) if n > 1 => format!("{n} photos selected; this one is at position {}", pos + 1),
             (_, Some(n)) => format!("Photo {n:04}"),
             (_, None) => "Excluded photo".into(),
         };
         let mut rows = Vec::new();
+        // Its problems first, so they are seen.
+        for issue in self.checked.issues_of(pos) {
+            let error = issue.severity() == Severity::Error;
+            rows.push(DetailRow {
+                label: if error { "Error" } else { "Warning" }.into(),
+                value: issue.to_string().into(),
+                warning: !error,
+                error,
+            });
+        }
+        let decision = self.checked.decisions.get(pos).copied().flatten();
+        let has_existing = self.existing_date(pos).is_some();
+        if let Some(date) = self.checked.dating.items.get(pos).and_then(|i| i.date) {
+            let full = date.when.strftime("%Y-%m-%d %H:%M:%S").to_string();
+            let value = if date.precision == rgscan_core::dates::Precision::Exact {
+                full
+            } else {
+                format!("{} (written as {full})", date.date_text())
+            };
+            let kept = has_existing && decision == Some(ExistingDateDecision::Keep);
+            rows.push(row(
+                "New date",
+                if kept {
+                    format!("{value}, for the file name only: the existing date is kept")
+                } else {
+                    value
+                },
+                false,
+            ));
+        }
+        for d in self.checked.names.items.get(pos).into_iter().flatten() {
+            rows.push(row("Archived as", d.name.clone(), false));
+        }
         if entry.presence == Presence::Missing {
             rows.push(row(
                 "",
@@ -392,7 +526,17 @@ impl EventView {
             let date = main.and_then(|m| m.existing_date());
             rows.push(row(
                 "Existing date",
-                date.map(|d| d.to_string()).unwrap_or_else(|| "none".into()),
+                match date {
+                    None => "none".into(),
+                    Some(d) => {
+                        let whose = if entry.record.existing_date.is_some() {
+                            "this photo's choice"
+                        } else {
+                            "the event's choice"
+                        };
+                        format!("{d}: {} ({whose})", decision_label(decision))
+                    }
+                },
                 false,
             ));
             if let Some(o) = main.and_then(|m| m.orientation_label()) {
@@ -421,6 +565,12 @@ impl EventView {
             rows.push(row(
                 "",
                 "Excluded: it gets no number and will not be archived.".into(),
+                false,
+            ));
+        } else if !self.checked.included(pos) {
+            rows.push(row(
+                "",
+                "Left out because its existing date is set to Exclude: it gets no number and will not be archived.".into(),
                 false,
             ));
         }
@@ -494,7 +644,7 @@ impl EventView {
     /// What the preview shows now: the image (if ready), a caption and a message.
     pub fn preview_view(&self, max: (u32, u32)) -> (Option<Image>, String, String) {
         let Some(p) = &self.preview else { return (None, String::new(), String::new()) };
-        let numbers = self.arrangement.sequence_numbers();
+        let numbers = self.checked.sequence_numbers();
         let label = numbers
             .get(p.pos)
             .copied()
@@ -570,7 +720,11 @@ mod tests {
         assert_eq!(dating.precision, Precision::Month);
         dating.start = Some(parse_date("2009-07").unwrap());
         let link = ProjectLink { can_update: true, ..ProjectLink::default() };
-        let mut view = EventView::new(loaded, reconciled, link, info.clone(), dating.clone(), 1);
+        let rules = Rules::from_settings(&rgscan_core::settings::Settings::default());
+        let mut view =
+            EventView::new(loaded, reconciled, link, info.clone(), dating.clone(), rules, 1);
+        assert_eq!(view.checked.names.folder, "2009-07 Trip up north");
+        assert_eq!(view.checked.names.items[0][0].name, "2009-07 Trip up north 0001.jpg");
         let p = view.project_file();
         assert_eq!(p.schema_version, PROJECT_SCHEMA_VERSION);
         assert_eq!((p.event, p.dating.as_ref()), (Some(info), Some(&dating)));

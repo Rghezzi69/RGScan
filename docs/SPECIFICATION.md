@@ -159,6 +159,11 @@ Dates are typed as `2009-06-14`, `2009-06` or `2009`, checked as they are typed,
 
 If a scan already has a capture date, the preview shows it, with the tag it came from, and the item gets a warning. The user chooses, for the event or per item: **Replace** (default once confirmed), **Keep existing**, or **Exclude**. Export is blocked until a choice is made.
 
+- **Keep existing** leaves the scan's date tags as they are: none of the capture date tags or the partial date in §9 is written. All the other event metadata is still written. The photo still takes its place in the count (§7.2), so switching a photo between Keep and Replace never moves the other photos' dates and times. Its file name uses the calculated date, like the others (the maintainer's decisions, 2026-12-03).
+- If a kept date falls outside the photo's period at the event's precision (another day at Day or Exact precision, another month at Month, another year at Year), the preview warns: "Kept date 2011-03-05 doesn't match this event (2009-06)". This is a warning, not an error. A kept date that is less precise (`2009` in a Day event in 2009) matches.
+- **Exclude** leaves the photo out, as if it were excluded in the grid: it gets no number and the numbers after it close up.
+- The event's choice applies to every photo that has an existing date, unless the photo has its own.
+
 The existing date is the first one found in this order: `EXIF:DateTimeOriginal`, `XMP-exif:DateTimeOriginal`, `XMP-photoshop:DateCreated` (may be only a year or month), `IPTC:DateCreated` with `IPTC:TimeCreated`, and `EXIF:CreateDate`. Empty or zero dates count as no date.
 
 FastFoto may store the scan time as the capture date. If samples show this (§15), RGScan detects it and labels it "scan date". Replace is then preselected, but the user still confirms it.
@@ -239,6 +244,8 @@ Optional settings (off by default):
 - Also write legacy IPTC-IIM fields (Keywords, ObjectName, Caption-Abstract), as UTF-8.
 
 All other existing metadata in the scan is preserved.
+
+For a photo whose existing date is kept (§7.3), the capture date tags and the honest partial date are not written at all, so its own dates stay as they are; every other row of the table is written as usual (the maintainer's decision, 2026-12-03).
 
 Keywords are typed separated by `;` or `,`; spaces around them are trimmed and repeats dropped. Place has four fields: Location, City, State and Country. While typing a keyword or place name, RGScan suggests matching ones already used in other events, so the spelling stays the same across events (the maintainer's decisions, 2026-12-02).
 
@@ -323,6 +330,8 @@ Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI cra
 - **Thumbnail grid:** sequence number, a back-present badge (`b`), a rotation badge and an excluded overlay. Drag and drop to reorder, multi-select with Ctrl/Shift.
 - **Preview table:** sequence, source file(s), existing date, new date/time, destination filename(s), status, warning. Sortable for viewing; the order is changed only in the grid.
 - **Large preview:** double-click or Enter. Shows the front with a toggle to the back (`B`) and the enhanced copy (`E`). Uses the arrow keys to move between photos.
+- **Event panel:** the event's fields (§7.1, §9) and its own problems. Text fields are saved shortly after typing stops. Dates, times and a custom interval are checked as they are typed and applied on Enter or when the field is left; the precision, interval and existing-date choice apply when chosen. The event-wide existing-date choice is shown only when some photos have an existing date. Lowering the precision shortens the start date (`2009-06-14` → `2009-06`); raising it keeps the date for the user to complete.
+- **Selected photo panel:** its problems, anchor (date and optional time; greyed out at Month, Year and Unknown precision), existing-date choice (for all selected photos that have an existing date), new date, archive file names, source files and existing date.
 
 ### 12.2 Keyboard
 
@@ -334,7 +343,7 @@ Framework: the same as RGView and RGDraw. Claude Code should confirm the GUI cra
 | Delete | Exclude / restore |
 | R / Shift+R / Ctrl+R | Rotate right / left / 180° (the back, while the large preview shows it) |
 | Ctrl+A | Select all |
-| A | Set selected item as anchor |
+| A | Set selected item as anchor: it keeps its current calculated date (and time at Exact precision), which can then be changed in the selected-photo panel |
 | Enter | Large preview (Enter or Esc closes it; ← → move between photos) |
 | B / E | Show back / enhanced in large preview |
 | Ctrl+Z / Ctrl+Y | Undo / redo (project edits) |

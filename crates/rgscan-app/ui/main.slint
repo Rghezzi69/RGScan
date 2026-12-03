@@ -2,9 +2,11 @@
 // RGScan's main window (SPECIFICATION §12.1). Phase 0: the layout, the two roots in the header,
 // the ExifTool status in the status bar, and the first-run / Settings dialog. Phase 1: the
 // events list and the suggested name and date. Phase 2: the thumbnail grid (ordering,
-// exclusion, rotation), the large preview, and the selected photo's details.
+// exclusion, rotation), the large preview, and the selected photo's details. Phase 3: the event
+// panel, the selected photo's anchor and existing-date choice, and the Settings dialog's dating,
+// naming and metadata options.
 
-import { Button, CheckBox, LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 
 global Colours {
     out property <color> error: #c42b1c;
@@ -43,6 +45,92 @@ export struct DetailRow {
     label: string,
     value: string,
     warning: bool,
+    error: bool,
+}
+
+// The event panel's fields (Phase 3). Text fields are saved as they are typed; dates, times
+// and the interval when Enter is pressed or the field is left (`committed`), each such change
+// being one undo step. `field` names: "name", "description", "keywords", "location", "city",
+// "state", "country", "start", "start-time", "interval-custom"; choices: "precision",
+// "interval", "existing".
+export global EventForm {
+    in property <bool> editable;
+    in-out property <string> name;
+    in property <[string]> precisions: ["Exact", "Day", "Month", "Year", "Unknown"];
+    in-out property <int> precision;
+    in-out property <string> start;
+    in property <string> start-hint;
+    in property <string> start-problem;
+    in-out property <string> start-time;
+    in property <string> start-time-problem;
+    in property <[string]> interval-labels;
+    in-out property <int> interval;
+    in-out property <string> interval-custom;
+    in property <string> interval-note;
+    in property <bool> interval-problem;
+    in-out property <string> description;
+    in-out property <string> keywords;
+    in-out property <string> location;
+    in-out property <string> city;
+    in-out property <string> state;
+    in-out property <string> country;
+    in-out property <bool> accuracy-note;
+    // Photos with an existing capture date, and the event's choice for them (0: not chosen).
+    in property <int> existing-count;
+    in-out property <int> existing;
+    // The event's own problems (no name, no start date, the template …).
+    in property <[DetailRow]> issues;
+    // Words used in other events that start with what is being typed in `suggest-field`.
+    in property <string> suggest-field;
+    in property <[string]> suggestions;
+    callback text-edited(field: string, text: string);
+    callback committed(field: string);
+    callback chosen(field: string, index: int);
+    callback accuracy-toggled();
+    callback suggestion-picked(field: string, word: string);
+}
+
+// The selected photo's own date (anchor) and existing-date choice (Phase 3).
+export global PhotoForm {
+    // One photo is current and can be edited.
+    in property <bool> shown;
+    in property <bool> editable;
+    // Anchors are used at the event's precision (Day or Exact).
+    in property <bool> anchors-used;
+    in-out property <string> anchor-date;
+    in-out property <string> anchor-time;
+    in property <string> anchor-problem;
+    // The photo has an existing capture date, and its choice (0: the event's).
+    in property <bool> has-existing;
+    in-out property <int> existing;
+    in property <string> event-choice;
+    in property <int> selected-count;
+    callback anchor-edited();
+    callback anchor-committed();
+    callback anchor-here();
+    callback existing-chosen(index: int);
+}
+
+// The Settings dialog's dating, naming and metadata options (Phase 3), checked as they are
+// typed (`edited`). OK is allowed only while `valid`.
+export global SettingsForm {
+    in-out property <string> default-time;
+    in property <string> default-time-problem;
+    in property <[string]> interval-labels;
+    in-out property <int> interval;
+    in-out property <string> interval-custom;
+    in property <string> interval-note;
+    in property <bool> interval-problem;
+    in-out property <string> template;
+    in property <string> template-problem;
+    in property <string> template-example;
+    in-out property <int> front-versions;
+    in-out property <string> creator;
+    in-out property <string> copyright;
+    in-out property <bool> file-dates;
+    in-out property <bool> iptc-iim;
+    in property <bool> valid: true;
+    callback edited();
 }
 
 // Grid tile pitch and size, shared with Rust (keep in step with the constants in
@@ -196,6 +284,160 @@ component PathField inherits VerticalLayout {
     }
 }
 
+// A small label above a field.
+component FieldLabel inherits Text {
+    font-size: 0.85rem;
+    color: Palette.foreground.with-alpha(0.7);
+}
+
+// A problem under a field, or a quiet note when there is none.
+component FieldMessage inherits VerticalLayout {
+    in property <string> problem;
+    in property <string> note;
+    if root.problem != "": Text {
+        text: root.problem;
+        wrap: word-wrap;
+        font-size: 0.85rem;
+        color: Colours.error;
+    }
+    if root.problem == "" && root.note != "": Text {
+        text: root.note;
+        wrap: word-wrap;
+        font-size: 0.85rem;
+        color: Palette.foreground.with-alpha(0.6);
+    }
+}
+
+// A labelled one-line field. `edited` as it is typed; `committed` on Enter or when the field
+// is left.
+component TextField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> problem;
+    in property <string> note;
+    in property <bool> enabled: true;
+    in-out property <string> text;
+    callback edited(text: string);
+    callback committed();
+    spacing: 2px;
+    if root.label != "": FieldLabel { text: root.label; }
+    // Puts the cursor at the end of the text, in the field (after a suggestion is picked).
+    public function cursor-to-end() {
+        edit.focus();
+        edit.select-all();
+        edit.clear-selection();
+    }
+    edit := LineEdit {
+        text <=> root.text;
+        enabled: root.enabled;
+        placeholder-text: root.placeholder;
+        accessible-label: root.label;
+        edited(t) => { root.edited(t); }
+        accepted(t) => { root.committed(); }
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.committed();
+            }
+        }
+    }
+    FieldMessage {
+        problem: root.problem;
+        note: root.note;
+    }
+}
+
+// Words to pick from while typing. Clicking one completes the field.
+component Suggestions inherits VerticalLayout {
+    in property <[string]> words;
+    callback picked(word: string);
+    spacing: 2px;
+    for word in root.words: Rectangle {
+        height: 24px;
+        border-radius: 3px;
+        background: touch.has-hover ? Palette.selection-background.with-alpha(0.5)
+            : Palette.foreground.with-alpha(0.06);
+        accessible-role: button;
+        accessible-label: "Use " + word;
+        accessible-action-default => { root.picked(word); }
+        Text {
+            x: 8px;
+            text: word;
+            vertical-alignment: center;
+            color: Palette.foreground;
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.picked(word); }
+        }
+    }
+}
+
+// A field of the event panel that suggests words used in other events.
+component SuggestField inherits VerticalLayout {
+    in property <string> field;
+    in property <string> label;
+    in property <string> placeholder;
+    in-out property <string> text;
+    spacing: 2px;
+    input := TextField {
+        label: root.label;
+        placeholder: root.placeholder;
+        enabled: EventForm.editable;
+        text <=> root.text;
+        edited(t) => { EventForm.text-edited(root.field, t); }
+    }
+    if EventForm.suggest-field == root.field && EventForm.suggestions.length > 0: Suggestions {
+        words: EventForm.suggestions;
+        picked(w) => {
+            EventForm.suggestion-picked(root.field, w);
+            input.cursor-to-end();
+        }
+    }
+}
+
+// The interval: a preset, or a custom number of seconds.
+component IntervalField inherits VerticalLayout {
+    in property <string> label;
+    in property <[string]> labels;
+    in property <bool> enabled: true;
+    in-out property <int> index;
+    in-out property <string> custom;
+    in property <string> note;
+    in property <bool> problem;
+    callback chosen(index: int);
+    callback edited();
+    callback committed();
+    spacing: 2px;
+    FieldLabel { text: root.label; }
+    HorizontalLayout {
+        spacing: 6px;
+        ComboBox {
+            model: root.labels;
+            enabled: root.enabled;
+            current-index <=> root.index;
+            selected => { root.chosen(self.current-index); }
+        }
+        if root.index == root.labels.length - 1: LineEdit {
+            text <=> root.custom;
+            enabled: root.enabled;
+            placeholder-text: "seconds";
+            accessible-label: root.label + " in seconds";
+            width: 90px;
+            edited => { root.edited(); }
+            accepted => { root.committed(); }
+            changed has-focus => {
+                if (!self.has-focus) {
+                    root.committed();
+                }
+            }
+        }
+    }
+    FieldMessage {
+        problem: root.problem ? root.note : "";
+        note: root.problem ? "" : root.note;
+    }
+}
+
 // The first-run dialog (choose the two roots) and the Settings dialog (the roots, the
 // ExifTool to use, and grouping).
 component SettingsOverlay inherits Rectangle {
@@ -232,7 +474,7 @@ component SettingsOverlay inherits Rectangle {
 
     card := Rectangle {
         width: min(640px, root.width - 32px);
-        height: layout.preferred-height;
+        height: min(layout.preferred-height, root.height - 32px);
         border-radius: 8px;
         background: Palette.alternate-background;
         border-width: 1px;
@@ -252,44 +494,114 @@ component SettingsOverlay inherits Rectangle {
                 font-weight: 600;
                 color: Palette.foreground;
             }
-            if root.first-run: Text {
-                text: "Choose the folder that holds your scans and the folder the archive will go to. RGScan only reads the scans; it never changes, renames, moves or deletes them.";
-                wrap: word-wrap;
-                color: Palette.foreground;
-            }
-            PathField {
-                label: "Scans root";
-                hint: "The folder that holds your scan folders, for example Photo Archive\\01 Scans.";
-                text <=> root.scans;
-                browse => { root.browse-scans(); }
-                edited => { root.edited(); }
-            }
-            PathField {
-                label: "Archive root";
-                hint: "The folder the archive is exported to, for example Photo Archive\\02 Archive. It must not be inside the scans root, or the other way round.";
-                text <=> root.archive;
-                browse => { root.browse-archive(); }
-                edited => { root.edited(); }
-            }
-            if !root.first-run: PathField {
-                label: "ExifTool";
-                placeholder: "Bundled ExifTool";
-                hint: "Leave empty to use the ExifTool that comes with RGScan.";
-                text <=> root.exiftool;
-                browse => { root.browse-exiftool(); }
-                edited => { root.edited(); }
-            }
-            if !root.first-run: VerticalLayout {
-                spacing: 4px;
-                CheckBox {
-                    text: "Group enhanced copies (_a) and backs (_b) with their front";
-                    checked <=> root.grouping;
-                }
-                Text {
-                    text: "Turn this off only if your scanner uses _a and _b in file names for something else.";
-                    wrap: word-wrap;
-                    font-size: 0.85rem;
-                    color: Palette.foreground.with-alpha(0.65);
+            // Scrolls when the window is too low for all the options.
+            ScrollView {
+                content-width: self.visible-width;
+                vertical-stretch: 1;
+                min-height: 120px;
+                preferred-height: fields.preferred-height;
+                fields := VerticalLayout {
+                    spacing: 14px;
+                    if root.first-run: Text {
+                        text: "Choose the folder that holds your scans and the folder the archive will go to. RGScan only reads the scans; it never changes, renames, moves or deletes them.";
+                        wrap: word-wrap;
+                        color: Palette.foreground;
+                    }
+                    PathField {
+                        label: "Scans root";
+                        hint: "The folder that holds your scan folders, for example Photo Archive\\01 Scans.";
+                        text <=> root.scans;
+                        browse => { root.browse-scans(); }
+                        edited => { root.edited(); }
+                    }
+                    PathField {
+                        label: "Archive root";
+                        hint: "The folder the archive is exported to, for example Photo Archive\\02 Archive. It must not be inside the scans root, or the other way round.";
+                        text <=> root.archive;
+                        browse => { root.browse-archive(); }
+                        edited => { root.edited(); }
+                    }
+                    if !root.first-run: PathField {
+                        label: "ExifTool";
+                        placeholder: "Bundled ExifTool";
+                        hint: "Leave empty to use the ExifTool that comes with RGScan.";
+                        text <=> root.exiftool;
+                        browse => { root.browse-exiftool(); }
+                        edited => { root.edited(); }
+                    }
+                    if !root.first-run: VerticalLayout {
+                        spacing: 4px;
+                        CheckBox {
+                            text: "Group enhanced copies (_a) and backs (_b) with their front";
+                            checked <=> root.grouping;
+                        }
+                        Text {
+                            text: "Turn this off only if your scanner uses _a and _b in file names for something else.";
+                            wrap: word-wrap;
+                            font-size: 0.85rem;
+                            color: Palette.foreground.with-alpha(0.65);
+                        }
+                    }
+                    if !root.first-run: VerticalLayout {
+                        spacing: 12px;
+                        Heading { text: "DATES AND NAMES"; }
+                        TextField {
+                            label: "Default time";
+                            text <=> SettingsForm.default-time;
+                            problem: SettingsForm.default-time-problem;
+                            note: "Used at Day, Month and Year precision, and for anchors without a time. Noon keeps the date safe if software shifts it for a time zone.";
+                            edited => { SettingsForm.edited(); }
+                        }
+                        IntervalField {
+                            label: "Interval for new events";
+                            labels: SettingsForm.interval-labels;
+                            index <=> SettingsForm.interval;
+                            custom <=> SettingsForm.interval-custom;
+                            note: SettingsForm.interval-note;
+                            problem: SettingsForm.interval-problem;
+                            chosen => { SettingsForm.edited(); }
+                            edited => { SettingsForm.edited(); }
+                        }
+                        TextField {
+                            label: "File name template";
+                            text <=> SettingsForm.template;
+                            problem: SettingsForm.template-problem;
+                            note: "Example: " + SettingsForm.template-example + ". Tokens: {date} {time} {event} {seq} {suffix} {ext}. It must contain {seq} and {suffix}, and end in .{ext}.";
+                            edited => { SettingsForm.edited(); }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            FieldLabel { text: "Front versions archived"; }
+                            ComboBox {
+                                model: [
+                                    "The original and the enhanced copy",
+                                    "The original only",
+                                    "The enhanced copy if there is one, otherwise the original"
+                                ];
+                                current-index <=> SettingsForm.front-versions;
+                            }
+                        }
+                        Heading { text: "METADATA"; }
+                        TextField {
+                            label: "Creator";
+                            text <=> SettingsForm.creator;
+                            edited => { SettingsForm.edited(); }
+                        }
+                        TextField {
+                            label: "Copyright";
+                            text <=> SettingsForm.copyright;
+                            note: "Written to every exported file; leave empty to write none.";
+                            edited => { SettingsForm.edited(); }
+                        }
+                        CheckBox {
+                            text: "Also set the files' own dates to the capture date";
+                            checked <=> SettingsForm.file-dates;
+                        }
+                        CheckBox {
+                            text: "Also write the older IPTC-IIM fields (keywords, title, caption)";
+                            checked <=> SettingsForm.iptc-iim;
+                        }
+                    }
                 }
             }
             if root.problem != "": Text {
@@ -307,7 +619,7 @@ component SettingsOverlay inherits Rectangle {
                 Button {
                     text: "OK";
                     primary: true;
-                    enabled: root.valid;
+                    enabled: root.valid && (root.first-run || SettingsForm.valid);
                     clicked => { root.ok(); }
                 }
             }
@@ -788,7 +1100,194 @@ component DetailList inherits VerticalLayout {
         Text {
             text: row.value;
             wrap: word-wrap;
-            color: row.warning ? Colours.warning : Palette.foreground;
+            color: row.error ? Colours.error : row.warning ? Colours.warning : Palette.foreground;
+        }
+    }
+}
+
+// The event's fields (SPECIFICATION §7.1, §9).
+component EventEditor inherits VerticalLayout {
+    in property <string> folder;
+    spacing: 10px;
+    if EventForm.issues.length > 0: DetailList { rows: EventForm.issues; }
+    TextField {
+        label: "Name";
+        enabled: EventForm.editable;
+        text <=> EventForm.name;
+        edited(t) => { EventForm.text-edited("name", t); }
+    }
+    VerticalLayout {
+        spacing: 2px;
+        FieldLabel { text: "Precision"; }
+        ComboBox {
+            model: EventForm.precisions;
+            enabled: EventForm.editable;
+            current-index <=> EventForm.precision;
+            selected => { EventForm.chosen("precision", self.current-index); }
+        }
+    }
+    // Unknown precision has no start date.
+    if EventForm.precision != 4: TextField {
+        label: "Start date";
+        placeholder: EventForm.start-hint;
+        enabled: EventForm.editable;
+        text <=> EventForm.start;
+        problem: EventForm.start-problem;
+        edited(t) => { EventForm.text-edited("start", t); }
+        committed => { EventForm.committed("start"); }
+    }
+    if EventForm.precision == 0: TextField {
+        label: "Start time";
+        placeholder: "14:30";
+        enabled: EventForm.editable;
+        text <=> EventForm.start-time;
+        problem: EventForm.start-time-problem;
+        edited(t) => { EventForm.text-edited("start-time", t); }
+        committed => { EventForm.committed("start-time"); }
+    }
+    if EventForm.precision != 4: IntervalField {
+        label: "Interval between photos";
+        labels: EventForm.interval-labels;
+        enabled: EventForm.editable;
+        index <=> EventForm.interval;
+        custom <=> EventForm.interval-custom;
+        note: EventForm.interval-note;
+        problem: EventForm.interval-problem;
+        chosen(i) => { EventForm.chosen("interval", i); }
+        edited => { EventForm.text-edited("interval-custom", EventForm.interval-custom); }
+        committed => { EventForm.committed("interval-custom"); }
+    }
+    if EventForm.existing-count > 0: VerticalLayout {
+        spacing: 2px;
+        FieldLabel {
+            text: EventForm.existing-count == 1 ? "1 photo already has a capture date"
+                : EventForm.existing-count + " photos already have a capture date";
+            wrap: word-wrap;
+        }
+        ComboBox {
+            model: ["Not chosen", "Replace", "Keep existing", "Exclude"];
+            enabled: EventForm.editable;
+            current-index <=> EventForm.existing;
+            selected => { EventForm.chosen("existing", self.current-index); }
+        }
+    }
+    VerticalLayout {
+        spacing: 2px;
+        FieldLabel { text: "Description"; }
+        TextEdit {
+            height: 64px;
+            wrap: word-wrap;
+            enabled: EventForm.editable;
+            text <=> EventForm.description;
+            edited(t) => { EventForm.text-edited("description", t); }
+        }
+    }
+    SuggestField {
+        field: "keywords";
+        label: "Keywords";
+        placeholder: "Separated by ; or ,";
+        text <=> EventForm.keywords;
+    }
+    SuggestField {
+        field: "location";
+        label: "Location";
+        placeholder: "Such as a beach or a house";
+        text <=> EventForm.location;
+    }
+    SuggestField {
+        field: "city";
+        label: "City";
+        text <=> EventForm.city;
+    }
+    SuggestField {
+        field: "state";
+        label: "State";
+        text <=> EventForm.state;
+    }
+    SuggestField {
+        field: "country";
+        label: "Country";
+        text <=> EventForm.country;
+    }
+    CheckBox {
+        text: "Add a date accuracy note";
+        enabled: EventForm.editable;
+        checked <=> EventForm.accuracy-note;
+        toggled => { EventForm.accuracy-toggled(); }
+    }
+    VerticalLayout {
+        spacing: 1px;
+        FieldLabel { text: "Scan folder"; }
+        Text {
+            text: root.folder;
+            wrap: word-wrap;
+            color: Palette.foreground;
+        }
+    }
+}
+
+// The selected photo's anchor and existing-date choice.
+component PhotoEditor inherits VerticalLayout {
+    spacing: 8px;
+    VerticalLayout {
+        spacing: 2px;
+        FieldLabel { text: "Anchor: this photo's own date and time"; }
+        HorizontalLayout {
+            spacing: 6px;
+            LineEdit {
+                text <=> PhotoForm.anchor-date;
+                min-width: 60px;
+                horizontal-stretch: 1;
+                enabled: PhotoForm.editable && PhotoForm.anchors-used;
+                placeholder-text: "yyyy-mm-dd";
+                accessible-label: "Anchor date";
+                edited => { PhotoForm.anchor-edited(); }
+                accepted => { PhotoForm.anchor-committed(); }
+                changed has-focus => {
+                    if (!self.has-focus) {
+                        PhotoForm.anchor-committed();
+                    }
+                }
+            }
+            LineEdit {
+                width: 64px;
+                text <=> PhotoForm.anchor-time;
+                enabled: PhotoForm.editable && PhotoForm.anchors-used;
+                placeholder-text: "time";
+                accessible-label: "Anchor time";
+                edited => { PhotoForm.anchor-edited(); }
+                accepted => { PhotoForm.anchor-committed(); }
+                changed has-focus => {
+                    if (!self.has-focus) {
+                        PhotoForm.anchor-committed();
+                    }
+                }
+            }
+            Button {
+                text: "Here";
+                enabled: PhotoForm.editable && PhotoForm.anchors-used;
+                clicked => { PhotoForm.anchor-here(); }
+            }
+        }
+        FieldMessage {
+            problem: PhotoForm.anchor-problem;
+            note: PhotoForm.anchors-used
+                ? "Counting restarts from this photo. Leave the time empty to keep counting on that day. Here (A) pins the photo's current date."
+                : "Anchors are used at Day and Exact precision only.";
+        }
+    }
+    if PhotoForm.has-existing: VerticalLayout {
+        spacing: 2px;
+        FieldLabel {
+            text: PhotoForm.selected-count > 1
+                ? "Existing capture date (for the " + PhotoForm.selected-count + " selected photos)"
+                : "Existing capture date";
+        }
+        ComboBox {
+            model: [PhotoForm.event-choice, "Replace", "Keep existing", "Exclude"];
+            enabled: PhotoForm.editable;
+            current-index <=> PhotoForm.existing;
+            selected => { PhotoForm.existing-chosen(self.current-index); }
         }
     }
 }
@@ -825,9 +1324,6 @@ export component MainWindow inherits Window {
     in property <bool> event-loading;
     in property <string> photos-message: "Open an event to see its photos.";
     in property <string> event-folder;
-    in property <string> event-name;
-    in property <string> event-date;
-    in property <string> event-precision;
     in property <string> event-problem;
 
     // Photo grid and editing.
@@ -1181,53 +1677,24 @@ export component MainWindow inherits Window {
                 }
                 Rectangle { width: 1px; background: Palette.border; }
 
-                // The event's suggested details (editing comes in Phase 3), the selected
-                // photo, and the ignored files.
+                // The event's fields, the selected photo (its anchor, existing-date choice and
+                // details), and the ignored files.
                 Rectangle {
-                    width: 280px;
+                    width: 300px;
                     background: Palette.background;
                     ScrollView {
+                        // Only up and down: the fields take the pane's width.
+                        content-width: self.visible-width;
                         VerticalLayout {
                             padding: 12px;
                             spacing: 8px;
                             alignment: start;
                             Heading { text: "EVENT"; }
                             if !root.event-open: Note {
-                                text: "Open an event to see the name and date suggested by its folder name.";
+                                text: "Open an event to edit its name, dates and details.";
                             }
-                            if root.event-open: GridLayout {
-                                spacing: 6px;
-                                Row {
-                                    Note { text: "Name"; }
-                                    Text {
-                                        text: root.event-name == "" ? "(none)" : root.event-name;
-                                        wrap: word-wrap;
-                                        color: Palette.foreground;
-                                    }
-                                }
-                                Row {
-                                    Note { text: "Date"; }
-                                    Text {
-                                        text: root.event-date == "" ? "(none)" : root.event-date;
-                                        color: Palette.foreground;
-                                    }
-                                }
-                                Row {
-                                    Note { text: "Precision"; }
-                                    Text { text: root.event-precision; color: Palette.foreground; }
-                                }
-                                Row {
-                                    Note { text: "Folder"; }
-                                    Text {
-                                        text: root.event-folder;
-                                        wrap: word-wrap;
-                                        color: Palette.foreground;
-                                    }
-                                }
-                            }
-                            if root.event-open: Note {
-                                text: "Suggested from the folder name.";
-                                font-size: 0.85rem;
+                            if root.event-open: EventEditor {
+                                folder: root.event-folder;
                             }
                             if root.event-problem != "": Text {
                                 text: root.event-problem;
@@ -1242,6 +1709,7 @@ export component MainWindow inherits Window {
                                 wrap: word-wrap;
                                 color: Palette.foreground;
                             }
+                            if root.event-open && PhotoForm.shown: PhotoEditor { }
                             if root.event-open: DetailList { rows: root.detail-rows; }
                             if root.ignored-rows.length > 0: Rectangle { height: 8px; }
                             if root.ignored-rows.length > 0: Heading {

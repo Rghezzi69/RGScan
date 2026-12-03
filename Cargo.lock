@@ -3813,6 +3813,7 @@ name = "rgscan-app"
 version = "0.3.0"
 dependencies = [
  "image",
+ "jiff",
  "kamadak-exif",
  "rfd",
  "rgscan-core",

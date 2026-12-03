@@ -40,6 +40,23 @@ Dating, naming and preview.
     file dates (off) and IPTC-IIM (off).
   - Keywords are typed separated by `;` or `,`. Keywords and place names used in other
     events are gathered to suggest while typing (shown in milestone 3c).
+- Milestone 3c, the editing screens:
+  - The event panel: name, precision, start date, start time (Exact), interval (presets or
+    custom seconds), the event-wide existing-date choice, description, keywords, place
+    (location, city, state, country) and the date-accuracy note, with the event's problems
+    above. Dates and times are checked as they are typed. Keywords and place names used in
+    other events are suggested under the field; clicking one fills it in.
+  - The selected photo panel: its problems, its anchor (typed, or `A` / Here to keep its
+    current date), its existing-date choice, its new date and its archive file names.
+  - The Settings dialog: default time, interval for new events, filename template (checked
+    as it is typed, with an example name), front versions, creator, copyright, file dates
+    and IPTC-IIM. The dialog scrolls when the window is low.
+  - The grid's numbers, exclusions and warning marks now come from the calculated preview,
+    so a photo left out by the Exclude choice shows as excluded and the others close up.
+- Keep existing (the maintainer's decisions, 2026-12-03): the photo keeps its place in the
+  count and its file name uses the calculated date; at export (Phase 4) its date tags are
+  not written. A kept date outside the photo's day, month or year at the event's precision
+  gets the warning "Kept date … doesn't match this event (…)".
 - Dates use jiff's calendar (`civil::Date`, `civil::DateTime`). chrono was chosen first but
   dropped before release, as it is now unmaintained (RUSTSEC-2026-0543); its maintainer
   recommends jiff. Slint still uses chrono internally, which is unaffected (the maintainer's
@@ -58,6 +75,8 @@ Dating, naming and preview.
 - SPECIFICATION §5.2 (an enhanced copy with no original), §7.1 (typed dates and times),
   §7.2 (anchors without a time, anchors at lower precisions, counting past the period, at
   most 9999 photos), §8.1 (template rules), §8.2 (tabs and line breaks) and §14 (jiff).
+- SPECIFICATION §7.3 and §9 (Keep existing and Exclude), §12.1 (event and selected photo
+  panels) and §12.2 (`A`).
 
 ## [0.3.0] - 2026-12-02 (Phase 2)
 

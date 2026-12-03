@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::dates::Precision;
+use crate::dates::{PartialDate, Precision};
 use crate::dating::{Dating, EventProblem, ItemProblem};
 use crate::naming::{EventNames, MAX_NAME_CHARS, PATH_WARNING_UNITS, TemplateError};
 
@@ -42,23 +42,52 @@ pub enum Issue {
     // The event.
     Template(TemplateError),
     NoEventName,
-    NoStartDate { precision: Precision },
+    NoStartDate {
+        precision: Precision,
+    },
     NoStartTime,
     NothingIncluded,
-    FolderExists { folder: String },
-    EventNameShortened { event: String },
+    FolderExists {
+        folder: String,
+    },
+    EventNameShortened {
+        event: String,
+    },
     // One photo.
-    Dating { item: usize, problem: ItemProblem },
-    ExistingDateUndecided { item: usize },
-    DuplicateName { item: usize, name: String },
-    FileExists { item: usize, name: String },
-    LongPath { item: usize, name: String },
+    Dating {
+        item: usize,
+        problem: ItemProblem,
+    },
+    ExistingDateUndecided {
+        item: usize,
+    },
+    /// Warning: a kept existing date outside the photo's period at the event's precision
+    /// (the maintainer's decision, 2026-12-03).
+    KeptDateMismatch {
+        item: usize,
+        kept: PartialDate,
+        event: PartialDate,
+    },
+    DuplicateName {
+        item: usize,
+        name: String,
+    },
+    FileExists {
+        item: usize,
+        name: String,
+    },
+    LongPath {
+        item: usize,
+        name: String,
+    },
 }
 
 impl Issue {
     pub fn severity(&self) -> Severity {
         match self {
-            Issue::EventNameShortened { .. } | Issue::LongPath { .. } => Severity::Warning,
+            Issue::EventNameShortened { .. }
+            | Issue::LongPath { .. }
+            | Issue::KeptDateMismatch { .. } => Severity::Warning,
             Issue::Dating { problem, .. } if !problem.is_error() => Severity::Warning,
             _ => Severity::Error,
         }
@@ -69,6 +98,7 @@ impl Issue {
         match self {
             Issue::Dating { item, .. }
             | Issue::ExistingDateUndecided { item }
+            | Issue::KeptDateMismatch { item, .. }
             | Issue::DuplicateName { item, .. }
             | Issue::FileExists { item, .. }
             | Issue::LongPath { item, .. } => Some(*item),
@@ -120,6 +150,9 @@ impl fmt::Display for Issue {
             Issue::ExistingDateUndecided { .. } => f.write_str(
                 "The scan already has a capture date: choose Replace, Keep or Exclude.",
             ),
+            Issue::KeptDateMismatch { kept, event, .. } => {
+                write!(f, "Kept date {kept} doesn't match this event ({event}).")
+            }
             Issue::DuplicateName { name, .. } => {
                 write!(f, "Another file in this event would also be called \"{name}\".")
             }
@@ -143,8 +176,8 @@ pub struct Checked<'a> {
     pub dating: &'a Dating,
     pub names: &'a EventNames,
     pub archive: &'a ArchiveState,
-    /// Per photo, in order: true if the scan already has a capture date.
-    pub has_existing_date: &'a [bool],
+    /// Per photo, in order: the date part of the capture date the scan already has, if any.
+    pub existing_dates: &'a [Option<PartialDate>],
     /// Per photo, in order: the decision that applies ([`effective_decision`]).
     pub decisions: &'a [Option<ExistingDateDecision>],
 }
@@ -185,11 +218,19 @@ pub fn validate(c: &Checked) -> Vec<Issue> {
             issues.push(Issue::Dating { item: i, problem: problem.clone() });
         }
         let included = item.seq.is_some();
-        if included
-            && c.has_existing_date.get(i).copied().unwrap_or(false)
-            && c.decisions.get(i).copied().flatten().is_none()
-        {
-            issues.push(Issue::ExistingDateUndecided { item: i });
+        let existing_date = c.existing_dates.get(i).copied().flatten();
+        if included && let Some(kept) = existing_date {
+            match c.decisions.get(i).copied().flatten() {
+                None => issues.push(Issue::ExistingDateUndecided { item: i }),
+                Some(ExistingDateDecision::Keep) => {
+                    if let Some(event) = period(c.precision, item.date.map(|d| d.when.date()))
+                        && !same_period(kept, event)
+                    {
+                        issues.push(Issue::KeptDateMismatch { item: i, kept, event });
+                    }
+                }
+                Some(_) => {}
+            }
         }
         for d in c.names.items.get(i).into_iter().flatten() {
             let key = d.name.to_lowercase();
@@ -205,6 +246,25 @@ pub fn validate(c: &Checked) -> Vec<Issue> {
         issues.push(Issue::LongPath { item: *i, name: name.clone() });
     }
     issues
+}
+
+/// The period a photo's date falls in at the event's precision: its calculated day, or its
+/// month or year. `None` at Unknown precision, or with no calculated date.
+fn period(precision: Precision, date: Option<jiff::civil::Date>) -> Option<PartialDate> {
+    let date = date.map(PartialDate::from_date)?;
+    match precision {
+        Precision::Exact | Precision::Day => Some(date),
+        Precision::Month => Some(PartialDate { day: None, ..date }),
+        Precision::Year => Some(PartialDate { month: None, day: None, ..date }),
+        Precision::Unknown => None,
+    }
+}
+
+/// True if the two dates agree as far as both go: `2009` agrees with `2009-06-14`, and
+/// `2009-06-14` with `2009-06`, but `2009-06-15` does not agree with `2009-06-14`.
+fn same_period(a: PartialDate, b: PartialDate) -> bool {
+    let agree = |x: Option<u8>, y: Option<u8>| x.zip(y).is_none_or(|(x, y)| x == y);
+    a.year == b.year && agree(a.month, b.month) && agree(a.day, b.day)
 }
 
 /// True if any issue blocks export.
@@ -227,7 +287,7 @@ mod tests {
         dating_items: Vec<DatingItem>,
         items: Vec<NamingItem>,
         archive: ArchiveState,
-        has_existing_date: Vec<bool>,
+        existing_dates: Vec<Option<PartialDate>>,
         decisions: Vec<Option<ExistingDateDecision>>,
     }
 
@@ -247,7 +307,7 @@ mod tests {
                     })
                     .collect(),
                 archive: ArchiveState::default(),
-                has_existing_date: vec![false; 3],
+                existing_dates: vec![None; 3],
                 decisions: vec![None; 3],
             }
         }
@@ -276,7 +336,7 @@ mod tests {
                 dating: &dating,
                 names: &names,
                 archive: &self.archive,
-                has_existing_date: &self.has_existing_date,
+                existing_dates: &self.existing_dates,
                 decisions: &self.decisions,
             })
         }
@@ -325,7 +385,7 @@ mod tests {
             dating: &dating,
             names: &names,
             archive: &ArchiveState::default(),
-            has_existing_date: &[false, false],
+            existing_dates: &[None, None],
             decisions: &[None, None],
         });
         assert_eq!(
@@ -343,7 +403,7 @@ mod tests {
             dating: &dating,
             names: &names,
             archive: &ArchiveState::default(),
-            has_existing_date: &[false, false],
+            existing_dates: &[None, None],
             decisions: &[None, None],
         });
         assert_eq!(issues, []);
@@ -420,7 +480,7 @@ mod tests {
             dating: &dating,
             names: &EventNames { event: "x".into(), ..EventNames::default() },
             archive: &ArchiveState::default(),
-            has_existing_date: &[],
+            existing_dates: &[],
             decisions: &[],
         });
         assert_eq!(issues, [Issue::Template(e), Issue::NothingIncluded]);
@@ -429,7 +489,8 @@ mod tests {
     #[test]
     fn existing_dates_need_a_decision() {
         let mut c = Case::new();
-        c.has_existing_date = vec![true, false, true];
+        let date = Some(parse_date("2009-06-14").unwrap());
+        c.existing_dates = vec![date, None, date];
         assert_eq!(
             c.run(),
             [Issue::ExistingDateUndecided { item: 0 }, Issue::ExistingDateUndecided { item: 2 }]
@@ -445,8 +506,57 @@ mod tests {
         assert_eq!(c.run(), []);
         // Exclude is applied by leaving the photo out; an excluded photo needs no decision.
         let mut c = Case::new();
-        c.has_existing_date = vec![true, false, false];
+        c.existing_dates = vec![Some(parse_date("2001").unwrap()), None, None];
         c.dating_items[0].included = false;
+        assert_eq!(c.run(), []);
+    }
+
+    /// The maintainer's decision (2026-12-03): a kept date outside the photo's period at the
+    /// event's precision is a warning, not an error.
+    #[test]
+    fn a_kept_date_outside_the_event_is_a_warning() {
+        let date = |s: &str| Some(parse_date(s).unwrap());
+        let keep = Some(ExistingDateDecision::Keep);
+        let mut c = Case::new();
+        c.decisions = vec![keep; 3];
+        // Day precision: photos 1–3 are on 2009-06-14.
+        c.existing_dates = vec![date("2009-06-14"), date("2009-06-15"), date("2009")];
+        let issues = c.run();
+        assert_eq!(
+            issues,
+            [Issue::KeptDateMismatch {
+                item: 1,
+                kept: parse_date("2009-06-15").unwrap(),
+                event: parse_date("2009-06-14").unwrap()
+            }]
+        );
+        assert!(!blocks_export(&issues));
+
+        // Month precision: a different day in the month is fine; another month is not.
+        c.precision = Precision::Month;
+        c.start = "2009-06";
+        c.existing_dates = vec![date("2009-06-30"), date("2011-03-05"), date("2009-07")];
+        let issues = c.run();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert_eq!(
+            issues[0].to_string(),
+            "Kept date 2011-03-05 doesn't match this event (2009-06)."
+        );
+        assert_eq!(issues[1].item(), Some(2));
+        assert!(issues.iter().all(|i| i.severity() == Severity::Warning));
+
+        // Year precision.
+        c.precision = Precision::Year;
+        c.start = "2009";
+        c.existing_dates = vec![date("2009-12-31"), date("2010-01-01"), None];
+        assert!(matches!(c.run()[..], [Issue::KeptDateMismatch { item: 1, .. }]));
+
+        // Replace, and Unknown precision, have nothing to compare.
+        c.decisions = vec![Some(ExistingDateDecision::Replace); 3];
+        assert_eq!(c.run(), []);
+        c.decisions = vec![keep; 3];
+        c.precision = Precision::Unknown;
+        c.start = "";
         assert_eq!(c.run(), []);
     }
 
