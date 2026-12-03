@@ -9,7 +9,7 @@ use std::fmt;
 
 use crate::dates::{PartialDate, Precision};
 use crate::dating::{Dating, EventProblem, ItemProblem};
-use crate::naming::{EventNames, MAX_NAME_CHARS, PATH_WARNING_UNITS, TemplateError};
+use crate::naming::{EventNames, MAX_NAME_CHARS, PATH_LIMIT, PATH_WARNING_UNITS, TemplateError};
 
 pub use crate::dating::ExistingDateDecision;
 
@@ -87,6 +87,12 @@ pub enum Issue {
         item: usize,
         name: String,
     },
+    /// Error: the longest path used while exporting this file is longer than the system
+    /// allows.
+    PathTooLong {
+        item: usize,
+        name: String,
+    },
     /// Warning: with the IPTC-IIM option on, a value longer than IPTC-IIM allows is
     /// shortened there (XMP keeps it whole).
     IptcShortened {
@@ -119,6 +125,7 @@ impl Issue {
             | Issue::DuplicateName { item, .. }
             | Issue::FileExists { item, .. }
             | Issue::LongPath { item, .. }
+            | Issue::PathTooLong { item, .. }
             | Issue::FilesMissing { item } => Some(*item),
             _ => None,
         }
@@ -182,7 +189,12 @@ impl fmt::Display for Issue {
             }
             Issue::LongPath { name, .. } => write!(
                 f,
-                "The full path of \"{name}\" is over {PATH_WARNING_UNITS} characters, which some programs cannot open."
+                "The full path of \"{name}\" while it is exported (in the incomplete folder, under its temporary name) is over {PATH_WARNING_UNITS} characters, which some programs cannot open."
+            ),
+            Issue::PathTooLong { name, .. } => write!(
+                f,
+                "The full path of \"{name}\" while it is exported would be longer than {PATH_LIMIT} {}, the most this system allows. Choose an archive root nearer the top of the drive, or a shorter event name.",
+                if cfg!(windows) { "characters" } else { "bytes" }
             ),
             Issue::IptcShortened { field } => write!(
                 f,
@@ -275,6 +287,9 @@ pub fn validate(c: &Checked) -> Vec<Issue> {
     for (i, name) in &c.names.long_paths {
         issues.push(Issue::LongPath { item: *i, name: name.clone() });
     }
+    for (i, name) in &c.names.too_long_paths {
+        issues.push(Issue::PathTooLong { item: *i, name: name.clone() });
+    }
     issues
 }
 
@@ -319,6 +334,7 @@ mod tests {
         archive: ArchiveState,
         existing_dates: Vec<Option<PartialDate>>,
         decisions: Vec<Option<ExistingDateDecision>>,
+        root: String,
     }
 
     impl Case {
@@ -339,6 +355,7 @@ mod tests {
                 archive: ArchiveState::default(),
                 existing_dates: vec![None; 3],
                 decisions: vec![None; 3],
+                root: r"D:\Photo Archive\02 Archive".into(),
             }
         }
 
@@ -357,7 +374,7 @@ mod tests {
                 precision: self.precision,
                 start: event.start,
                 front_versions: FrontVersions::Both,
-                archive_root: "D:\\Photo Archive\\02 Archive",
+                archive_root: &self.root,
             };
             let names = name_event(&naming, &self.items, &dating.items);
             validate(&Checked {
@@ -622,5 +639,20 @@ mod tests {
         assert!(matches!(issues[0], Issue::EventNameShortened { .. }));
         assert!(issues.iter().all(|i| i.severity() == Severity::Warning), "{issues:?}");
         assert!(!blocks_export(&issues));
+    }
+
+    #[test]
+    fn a_path_longer_than_the_system_allows_blocks_export() {
+        let mut c = Case::new();
+        c.root = format!(r"D:\{}", r"x\".repeat(crate::naming::PATH_LIMIT / 2));
+        let issues = c.run();
+        assert_eq!(issues.len(), 3, "one for each photo: {issues:?}");
+        assert_eq!(
+            issues[1],
+            Issue::PathTooLong { item: 1, name: "2009-06-14 Queensland Holiday 0002.jpg".into() }
+        );
+        assert!(blocks_export(&issues));
+        assert!(issues[0].to_string().contains("the most this system allows"));
+        assert_eq!(issues[1].item(), Some(1));
     }
 }

@@ -23,8 +23,36 @@ use crate::model::Role;
 pub const DEFAULT_TEMPLATE: &str = "{date} {event} {seq}{suffix}.{ext}";
 /// The longest file (or folder) name, in characters.
 pub const MAX_NAME_CHARS: usize = 180;
-/// Longer full paths get a warning, counted in UTF-16 units as Windows counts them.
+/// Longer paths get a warning (some programs, and Windows without long-path support, cannot
+/// open them), counted in UTF-16 units as Windows counts them.
 pub const PATH_WARNING_UNITS: usize = 250;
+/// The longest path the system allows, and the unit it is counted in: UTF-16 units on
+/// Windows (with long-path support, which RGScan and the bundled ExifTool use: confirmed with
+/// ExifTool 13.64, 2026-12-03), bytes elsewhere (`PATH_MAX`).
+#[cfg(windows)]
+pub const PATH_LIMIT: usize = 32_760;
+#[cfg(target_os = "macos")]
+pub const PATH_LIMIT: usize = 1023;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const PATH_LIMIT: usize = 4095;
+/// The export writes into `<event folder>` plus this, and renames it to the event folder
+/// once every file is verified (the maintainer's decision, 2026-12-03).
+pub const INCOMPLETE_SUFFIX: &str = ".rgscan-incomplete";
+/// Temporary files are `<final name without extension>` plus this, plus `.<ext>`.
+pub const TEMP_MARK: &str = ".rgscan-tmp";
+
+/// The temporary name a file is written under before it is verified.
+pub fn temp_name(final_name: &str) -> String {
+    match final_name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}{TEMP_MARK}.{ext}"),
+        None => format!("{final_name}{TEMP_MARK}"),
+    }
+}
+
+/// The length of a path as the system limits it: UTF-16 units on Windows, bytes elsewhere.
+fn system_length(path_units: usize, path_bytes: usize) -> usize {
+    if cfg!(windows) { path_units } else { path_bytes }
+}
 /// `{date}` at Unknown precision.
 pub const UNDATED: &str = "Undated";
 
@@ -263,8 +291,12 @@ pub struct EventNames {
     pub event: String,
     /// True if the event name was shortened to keep names within [`MAX_NAME_CHARS`].
     pub shortened: bool,
-    /// Destinations whose full path is over [`PATH_WARNING_UNITS`]: (photo index, name).
+    /// Destinations whose longest path during export (in the incomplete folder, under the
+    /// temporary name) is over [`PATH_WARNING_UNITS`]: (photo index, name).
     pub long_paths: Vec<(usize, String)>,
+    /// Destinations whose longest path during export is over [`PATH_LIMIT`]: export is
+    /// impossible.
+    pub too_long_paths: Vec<(usize, String)>,
 }
 
 /// The settings that name an event's files.
@@ -345,6 +377,7 @@ fn name_with(naming: &Naming, event: &str, items: &[NamingItem], dates: &[ItemDa
     let folder = not_reserved(clean(&format!("{folder_date} {event}")));
     let root = naming.archive_root.trim_end_matches(['\\', '/']);
     let mut long_paths = Vec::new();
+    let mut too_long_paths = Vec::new();
     let mut out = Vec::with_capacity(items.len());
     for (i, (item, date)) in items.iter().zip(dates).enumerate() {
         let Some(seq) = date.seq else {
@@ -363,19 +396,26 @@ fn name_with(naming: &Naming, event: &str, items: &[NamingItem], dates: &[ItemDa
                 ext: extension(source),
             };
             let name = naming.template.render(&values);
-            let path_units = root.encode_utf16().count()
-                + 1
-                + folder.encode_utf16().count()
-                + 1
-                + name.encode_utf16().count();
-            if path_units > PATH_WARNING_UNITS {
+            // The longest path used: the temporary name in the incomplete folder.
+            let longest = format!("{root}/{folder}{INCOMPLETE_SUFFIX}/{}", temp_name(&name));
+            let units = longest.encode_utf16().count();
+            if system_length(units, longest.len()) > PATH_LIMIT {
+                too_long_paths.push((i, name.clone()));
+            } else if units > PATH_WARNING_UNITS {
                 long_paths.push((i, name.clone()));
             }
             files.push(Destination { role, source: source.to_string(), name });
         }
         out.push(files);
     }
-    EventNames { folder, items: out, event: event.to_string(), shortened: false, long_paths }
+    EventNames {
+        folder,
+        items: out,
+        event: event.to_string(),
+        shortened: false,
+        long_paths,
+        too_long_paths,
+    }
 }
 
 #[cfg(test)]
@@ -723,5 +763,33 @@ mod tests {
         let e =
             name_event(&n, &[photo("1.jpg")], &dated(Precision::Year, "1987", &all_included(1)));
         assert!(e.long_paths.is_empty());
+        assert!(e.too_long_paths.is_empty());
+    }
+
+    /// The maintainer's request (2026-12-03): lengths are measured on the longest path the
+    /// export uses, the temporary name inside `<folder>.rgscan-incomplete`.
+    #[test]
+    fn paths_are_measured_where_the_export_writes_them() {
+        assert_eq!(temp_name("1987 Trip 0001.jpg"), "1987 Trip 0001.rgscan-tmp.jpg");
+        assert_eq!(temp_name("noext"), "noext.rgscan-tmp");
+        let t = Template::default();
+        let mut n = naming(&t, "Trip", Precision::Year, "1987");
+        // Final path: root + \ + "1987 Trip" (9) + \ + "1987 Trip 0001.jpg" (18) = 250 with
+        // a root of 221 units: no warning for the final path alone. During export it is
+        // 221 + 1 + 9 + 18 + 1 + 29 = 279.
+        let root = format!("D:\\{}", "x".repeat(218));
+        assert_eq!(root.encode_utf16().count(), 221);
+        n.archive_root = &root;
+        let one = [photo("1.jpg")];
+        let dates = dated(Precision::Year, "1987", &all_included(1));
+        let e = name_event(&n, &one, &dates);
+        assert_eq!(e.long_paths, [(0, "1987 Trip 0001.jpg".to_string())]);
+        assert!(e.too_long_paths.is_empty());
+        // Beyond what the system allows: an error, not a warning.
+        let huge = format!("D:\\{}", "x\\".repeat(PATH_LIMIT / 2));
+        n.archive_root = &huge;
+        let e = name_event(&n, &one, &dates);
+        assert_eq!(e.too_long_paths, [(0, "1987 Trip 0001.jpg".to_string())]);
+        assert!(e.long_paths.is_empty(), "reported once, as the error");
     }
 }

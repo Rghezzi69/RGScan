@@ -1,7 +1,7 @@
 Licences used:
-  MIT License: 360 libraries
+  MIT License: 367 libraries
   Unicode License v3: 26 libraries
-  Apache License 2.0: 16 libraries
+  Apache License 2.0: 17 libraries
   GNU General Public License v3.0 only: 10 libraries
   BSD 2-Clause "Simplified" License: 6 libraries
   BSD 3-Clause "New" or "Revised" License: 4 libraries
@@ -1046,7 +1046,7 @@ Apache License
 
 ========================================================================
 Apache License 2.0
-Used by: ab_glyph 0.2.32, ab_glyph_rasterizer 0.1.10, accesskit_winit 0.34.2, dunce 1.0.5, owned_ttf_parser 0.25.1
+Used by: ab_glyph 0.2.32, ab_glyph_rasterizer 0.1.10, accesskit_winit 0.34.2, dunce 1.0.5, owned_ttf_parser 0.25.1, ryu 1.0.23
 ------------------------------------------------------------------------
 Apache License
 Version 2.0, January 2004
@@ -2286,7 +2286,7 @@ DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 MIT License
-Used by: heck 0.5.0, unicode-bidi 0.3.18, unicode-segmentation 1.13.3, unicode-width 0.2.3, unicode-xid 0.2.6
+Used by: fs4 1.1.1, heck 0.5.0, unicode-bidi 0.3.18, unicode-segmentation 1.13.3, unicode-width 0.2.3, unicode-xid 0.2.6
 ------------------------------------------------------------------------
 Copyright (c) 2015 The Rust Project Developers
 
@@ -5047,7 +5047,7 @@ SOFTWARE.
 
 ========================================================================
 MIT License
-Used by: accesskit 0.25.2, accesskit_atspi_common 0.21.1, accesskit_consumer 0.39.2, accesskit_macos 0.27.2, accesskit_unix 0.24.1, accesskit_windows 0.35.2, block2 0.5.1, block2 0.6.2, chrono 0.4.45, dispatch2 0.3.1, dispatch 0.2.0, dpi 0.1.2, libm 0.2.16, lyon_algorithms 1.0.22, lyon_extra 1.1.0, lyon_geom 1.0.20, lyon_path 1.0.19, objc-sys 0.3.5, objc2-app-kit 0.2.2, objc2-app-kit 0.3.2, objc2-core-foundation 0.3.2, objc2-core-graphics 0.3.2, objc2-core-text 0.3.2, objc2-encode 4.1.0, objc2-foundation 0.2.2, objc2-foundation 0.3.2, objc2-quartz-core 0.3.2, objc2-uniform-type-identifiers 0.3.2, objc2 0.5.3, objc2 0.6.5, taffy 0.15.1, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.2.1, windows-numerics 0.3.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.52.0, windows-sys 0.59.0, windows-sys 0.61.2, windows-targets 0.52.6, windows-threading 0.2.1, windows 0.62.2, windows_x86_64_gnu 0.52.6, windows_x86_64_msvc 0.52.6
+Used by: accesskit 0.25.2, accesskit_atspi_common 0.21.1, accesskit_consumer 0.39.2, accesskit_macos 0.27.2, accesskit_unix 0.24.1, accesskit_windows 0.35.2, block2 0.5.1, block2 0.6.2, chrono 0.4.45, dispatch2 0.3.1, dispatch 0.2.0, dpi 0.1.2, libm 0.2.16, lyon_algorithms 1.0.22, lyon_extra 1.1.0, lyon_geom 1.0.20, lyon_path 1.0.19, objc-sys 0.3.5, objc2-app-kit 0.2.2, objc2-app-kit 0.3.2, objc2-core-foundation 0.3.2, objc2-core-graphics 0.3.2, objc2-core-text 0.3.2, objc2-encode 4.1.0, objc2-foundation 0.2.2, objc2-foundation 0.3.2, objc2-quartz-core 0.3.2, objc2-uniform-type-identifiers 0.3.2, objc2 0.5.3, objc2 0.6.5, taffy 0.15.1, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-numerics 0.3.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.101.0, windows-sys 0.52.0, windows-sys 0.59.0, windows-sys 0.61.2, windows-targets 0.52.6, windows-threading 0.2.1, windows 0.62.2, windows_x86_64_gnu 0.52.6, windows_x86_64_msvc 0.52.6
 ------------------------------------------------------------------------
 MIT License
 
@@ -5604,7 +5604,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 MIT License
-Used by: byteorder-lite 0.1.0, jiff-core 1.1.0, jiff 1.1.0, memchr 2.8.3
+Used by: byteorder-lite 0.1.0, csv-core 0.1.13, csv 1.4.0, jiff-core 1.1.0, jiff-tzdb-platform 1.0.0, jiff-tzdb 1.0.0, jiff 1.1.0, memchr 2.8.3
 ------------------------------------------------------------------------
 The MIT License (MIT)
 

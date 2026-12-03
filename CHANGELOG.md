@@ -25,6 +25,31 @@ Export.
     non-transparent medium".
 - An included photo whose files are missing is now an error (it cannot be exported until it
   is excluded or its files are back).
+- Milestone 4b, the file and ExifTool steps (not connected to the window yet):
+  - The no-replace rename for files and folders: Windows `MoveFileExW` without replace,
+    Linux `renameat2(RENAME_NOREPLACE)`, macOS `renamex_np(RENAME_EXCL)`; then a hard link;
+    then check-then-rename (Linux and macOS). The method used is reported for the log. This
+    is the one approved `unsafe` code, and CI allows it in that file only (the maintainer's
+    decision, 2026-12-03).
+  - Retries for brief locks: the rename and the temporary-file delete try again up to 5
+    times over 2 seconds after a sharing violation or "access denied", reporting each
+    retry; other errors fail at once.
+  - The export folder: created as `<event folder>.rgscan-incomplete`, reopened for Resume,
+    renamed to its final name at the end; only RGScan's own `*.rgscan-tmp.<ext>` files in
+    it can be deleted; everything goes through the scans guard.
+  - The scan's size, modified time and SHA-256 (read-only), and the free space on the
+    archive drive.
+  - The JSONL and CSV processing logs, with local times and the UTC offset; the JSONL log is
+    synced to disk line by line, and Resume drops a line cut off by a crash.
+  - ExifTool: the write command is built in one place, which refuses an output that is not
+    a temporary file, is the scan itself or is under the scans root, and any tag name that
+    is not a plain `Group:Name`. Values travel with `-ec` escapes. Reading back checks every
+    tag, the dates left alone, the image data hash and the file date.
+- Path lengths are measured on the longest path the export uses (the temporary name in the
+  incomplete folder): a warning over 250 characters, and an error over what the system
+  allows (the maintainer's request, 2026-12-03). The bundled ExifTool 13.64 was checked to
+  write and read paths over 260 characters on Windows, and RGScan passes its
+  `WindowsLongPath` option.
 
 ### Docs
 
@@ -33,6 +58,7 @@ Export.
   retries on sharing violations; the rename method logged; Resume inside the incomplete
   folder (the maintainer's decisions, 2026-12-03). §8.3 (missing files), §9 (the accuracy
   note, IPTC-IIM limits, empty fields, file dates of kept photos); ROADMAP Phase 4.
+- SPECIFICATION §8.2 (path lengths during export) and §11 (`WindowsLongPath`, `-ec`).
 
 ## [0.4.0] - 2026-12-03 (Phase 3)
 

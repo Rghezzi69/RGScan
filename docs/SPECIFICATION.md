@@ -208,7 +208,7 @@ The archive event folder is named `{date} {event}` using the event's start date 
 - Trim trailing spaces and dots.
 - Avoid Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`9`, `LPT1`–`9`).
 - Keep apostrophes, brackets, accented characters and other Unicode letters.
-- Filename at most 180 characters (the event name is shortened if needed, with a warning). Warn if the full destination path is over 250 characters.
+- Filename at most 180 characters (the event name is shortened if needed, with a warning). Path lengths are measured on the longest path the export uses: the temporary name inside `<event folder>.rgscan-incomplete` (the maintainer's request, 2026-12-03). Over 250 characters gets a warning, as some programs cannot open such paths. Longer than the system allows is an error that blocks export: on Windows 32,760 characters, as RGScan and the bundled ExifTool use long paths (ExifTool's `WindowsLongPath` option, checked with ExifTool 13.64 on 2026-12-03); 1,023 bytes on macOS and 4,095 on Linux.
 
 ### 8.3 Conflicts
 
@@ -301,7 +301,7 @@ Fields: source path, source filename, role (front/enhanced/back), source size, s
 
 - **Bundled.** Windows: the official 64-bit Windows package (`exiftool.exe` plus `exiftool_files\`). macOS/Linux: the Image-ExifTool Perl distribution, run with the system `perl`. A missing Perl gives a clear error. Perl is still shipped with current macOS, but check this on macOS 26.
 - Settings can point to a different ExifTool. The status bar shows the version in use.
-- Run as one persistent process (`-stay_open True -@ -`). Commands are passed as argument lists, never as shell strings. Use `-charset filename=utf8` and UTF-8 argument files, so paths with spaces, apostrophes and accents work on Windows.
+- Run as one persistent process (`-stay_open True -@ -`). Commands are passed as argument lists, never as shell strings. Use `-charset filename=utf8` and UTF-8 argument files, so paths with spaces, apostrophes and accents work on Windows. Every write and read-back command also passes `-api WindowsLongPath=1`, so paths over 260 characters work on Windows. Tag values are passed with ExifTool's `-ec` escapes (`\n` for a line break), so an argument never holds a line break.
 - Reading an event: one batched `-json -n` call for all files in the folder.
 - All commands, output and errors go to the application log. Commands for exports also go into that export's log.
 - Every command has a time limit: 30 seconds plus 200 ms per file. If ExifTool does not finish in time, it is stopped, the command fails with a clear message, and a new ExifTool process is started.

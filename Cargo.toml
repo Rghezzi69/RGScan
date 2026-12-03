@@ -25,7 +25,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Calendar dates and times for dating: a proven, maintained calendar rather than
 # hand-written date arithmetic (the maintainer's decisions, 2026-12-02 and 2026-12-03; chrono
-# was dropped as unmaintained, RUSTSEC-2026-0543). Civil dates only: no time zone database.
+# was dropped as unmaintained, RUSTSEC-2026-0543). The dating rules use civil dates only;
+# rgscan-files adds the system time zone for the processing logs' local times.
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 directories = "6"
 # Real paths without Windows' `\\?\` prefix, so they can be shown and compared.
@@ -42,6 +43,12 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # Reads the small thumbnail embedded in a scan's EXIF data, as in RGView.
 kamadak-exif = "0.6"
 sha2 = "0.10"
+# Export (Phase 4): the no-replace rename (rustix on Linux and macOS, the Windows API on
+# Windows), free space, and the CSV processing log.
+rustix = { version = "1.1", features = ["fs"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+fs4 = "1.1"
+csv = "1.4"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

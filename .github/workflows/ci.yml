@@ -28,11 +28,14 @@ jobs:
       - run: cargo fmt --all --check
       - name: No unsafe-code exemptions in our own source
         # Only the attributes #[allow(unsafe_code)] and #![allow(unsafe_code)]; comments that
-        # mention them are fine.
+        # mention them are fine. The one approved exception (the maintainer's decision,
+        # 2026-12-03) is the no-replace rename in rgscan-files/src/no_replace.rs, which calls
+        # Windows' MoveFileExW.
         run: |
-          if grep -rnE '#!?\[[[:space:]]*allow[[:space:]]*\([[:space:]]*unsafe_code[[:space:]]*\)[[:space:]]*\]' crates/*/src; then
-            echo "allow(unsafe_code) is not permitted"; exit 1
-          fi
+          found=$(grep -rnE '#!?\[[[:space:]]*allow[[:space:]]*\([[:space:]]*unsafe_code[[:space:]]*\)[[:space:]]*\]' crates/*/src | grep -v '^crates/rgscan-files/src/no_replace.rs:' || true)
+          if [ -n "$found" ]; then echo "allow(unsafe_code) is not permitted:"; echo "$found"; exit 1; fi
+          unsafe_blocks=$(grep -rnE '\bunsafe[[:space:]]*\{' crates/*/src | grep -v '^crates/rgscan-files/src/no_replace.rs:' || true)
+          if [ -n "$unsafe_blocks" ]; then echo "unsafe code is only allowed in no_replace.rs:"; echo "$unsafe_blocks"; exit 1; fi
       - name: No std::fs::rename outside replace_own_file
         # CLAUDE.md: never rename onto a destination that may exist; the one exception is
         # replace_own_file in rgscan-files/src/own_file.rs.

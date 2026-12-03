@@ -16,6 +16,7 @@ use crate::dates::Precision;
 use crate::dating::ExistingDateDecision;
 use crate::event_info::EventInfo;
 use crate::model::Role;
+pub use crate::naming::{INCOMPLETE_SUFFIX, TEMP_MARK, temp_name};
 use crate::preview::EventPreview;
 use crate::project::Rotation;
 use crate::scan_metadata::DateTimeValue;
@@ -23,11 +24,6 @@ use crate::scan_metadata::DateTimeValue;
 /// `XMP-iptcExt:DigitalSourceType` for a scanned print: "Digitised from a non-transparent
 /// medium" in the IPTC vocabulary (checked 2026-12-03).
 pub const DIGITAL_SOURCE_TYPE: &str = "http://cv.iptc.org/newscodes/digitalsourcetype/print";
-/// The export is written into `<event folder>` plus this, and renamed to the event folder
-/// once every file is verified (the maintainer's decision, 2026-12-03).
-pub const INCOMPLETE_SUFFIX: &str = ".rgscan-incomplete";
-/// Temporary files are `<final name without extension>` plus this, plus `.<ext>`.
-pub const TEMP_MARK: &str = ".rgscan-tmp";
 /// IPTC-IIM limits, in bytes of UTF-8.
 pub const IPTC_KEYWORD_BYTES: usize = 64;
 pub const IPTC_OBJECT_NAME_BYTES: usize = 64;
@@ -207,13 +203,6 @@ pub fn kept_date_time(value: &DateTimeValue, default_time: Time) -> DateTime {
         .and_then(|(h, m, s)| Time::new(h as i8, m as i8, s as i8, 0).ok())
         .unwrap_or(default_time);
     value.date.first_day().to_datetime(time)
-}
-
-fn temp_name(final_name: &str) -> String {
-    match final_name.rsplit_once('.') {
-        Some((stem, ext)) => format!("{stem}{TEMP_MARK}.{ext}"),
-        None => format!("{final_name}{TEMP_MARK}"),
-    }
 }
 
 /// Checks that the event can be exported: no errors (with nothing included, the checks
