@@ -10,10 +10,6 @@
 //! read it back and verify; check the scan is unchanged; hash the copy; give it its final
 //! name without replacing anything; check the scan again; log it. When every file is done,
 //! the folder is renamed from `<folder>.rgscan-incomplete` to its final name.
-//!
-//! Connected to the window in milestone 4d.
-
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,11 +20,12 @@ use rgscan_core::model::Role;
 use rgscan_core::plan::{ExportPlan, FilePlan};
 use rgscan_core::project::ExportRecord;
 use rgscan_files::ScansGuard;
-use rgscan_files::export_folder::ExportFolder;
+use rgscan_files::durable::{FolderFlush, flush_file, flush_folder};
+use rgscan_files::export_folder::{ExportFolder, FolderError};
 use rgscan_files::export_log::{
     ExportLog, FileRecord, LogRecord, local_now, local_now_for_name, read_log,
 };
-use rgscan_files::retry::Retry;
+use rgscan_files::retry::{Retry, is_transient};
 use rgscan_files::source_check::{available_space, sha256_file, space_needed, stamp};
 use rgscan_metadata::{
     ExifTool, ReadBack, WriteRequest, read_back, tags_for_log, tags_to_check, verify, write_copy,
@@ -65,9 +62,13 @@ pub enum Step {
     Verify,
     SourceUnchanged,
     HashCopy,
+    /// Flush the verified copy to disk (the maintainer's request, 2026-12-04).
+    Flush,
     Rename,
     SourceStillUnchanged,
     Log,
+    /// The folder's final name, after every file (for injection only; `file` is ignored).
+    FolderRename,
 }
 
 /// A failure injected by a test.
@@ -113,6 +114,22 @@ pub fn time_left(left: Duration) -> String {
     }
 }
 
+/// What to say when every file is done but the folder rename failed. `in_use`: the error was
+/// a lock (sharing violation or access denied), the usual cause being a window showing it.
+pub fn folder_message(files: usize, in_use: bool, reason: &str) -> String {
+    let all =
+        format!("All {files} {} exported and verified.", if files == 1 { "file" } else { "files" });
+    if in_use {
+        format!(
+            "{all} The folder couldn't be renamed because it's in use — close any windows showing it, then press Finish."
+        )
+    } else {
+        format!(
+            "{all} The folder couldn't be renamed: {reason}. Put that right, then press Finish."
+        )
+    }
+}
+
 /// Where the time went, for the log and the report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Timings {
@@ -120,6 +137,8 @@ pub struct Timings {
     pub hashing: Duration,
     /// ExifTool: reading the scans, writing and reading back the copies.
     pub exiftool: Duration,
+    /// Flushing the copies to disk before their rename.
+    pub flushing: Duration,
     pub total: Duration,
 }
 
@@ -144,6 +163,16 @@ pub enum Outcome {
     Cancelled {
         files_done: usize,
         log: PathBuf,
+    },
+    /// Every file is written and verified, but the folder could not be given its final name
+    /// even after the retries (Explorer or digiKam has it open, for example). Not a failure:
+    /// Finish tries the folder rename again (the maintainer's request, 2026-12-04).
+    FolderNotRenamed {
+        files: usize,
+        warnings: usize,
+        log: PathBuf,
+        /// What to tell the user ([`folder_message`]).
+        message: String,
     },
     /// Only with an injected crash.
     Crashed,
@@ -289,6 +318,10 @@ impl Run<'_> {
         fault(job, index, Step::HashCopy)?;
         let final_sha = Self::timed(&mut self.timings.hashing, || sha256_file(&temp))
             .map_err(|e| at(Step::HashCopy)(e.to_string()))?;
+
+        fault(job, index, Step::Flush)?;
+        Self::timed(&mut self.timings.flushing, || flush_file(&temp, &job.guard))
+            .map_err(|e| at(Step::Flush)(format!("the copy could not be flushed to disk: {e}")))?;
 
         fault(job, index, Step::Rename)?;
         let mut on_retry = Vec::new();
@@ -512,6 +545,7 @@ pub fn run(
                 finished: None,
                 complete: false,
                 files: 0,
+                folder_pending: false,
             };
             (folder, log, HashSet::new(), record)
         }
@@ -552,6 +586,7 @@ pub fn run(
                 finished: None,
                 complete: false,
                 files: done.len(),
+                folder_pending: false,
             };
             (folder, log, done, record)
         }
@@ -648,45 +683,51 @@ pub fn run(
 
     // Every file verified: the folder gets its final name (§10.1 step 6).
     let Run { mut log, folder, mut timings, methods, .. } = run;
-    let mut folder_retries = Vec::new();
-    let finished = folder.finish(|r: &Retry| folder_retries.push((r.attempt, r.error.to_string())));
-    for (attempt, error) in folder_retries {
-        let path = job.archive_root.join(&plan.incomplete_folder).display().to_string();
-        let _ = log.record(&LogRecord::Retry { time: local_now(), path, attempt, error });
-    }
-    let (final_folder, folder_method) = match finished {
-        Ok(f) => f,
-        Err(e) => {
-            let reason = format!(
-                "Every file was written, but the folder could not be given its final name: {e}"
-            );
+    let mut method_lines: Vec<String> = methods.iter().map(|(m, n)| format!("{m} ({n})")).collect();
+    let folder_fault = job.fault.is_some_and(|f| f.step == Step::FolderRename);
+    let incomplete = job.archive_root.join(&plan.incomplete_folder);
+    let closed = close_folder(folder, incomplete, folder_fault, &job.guard, &mut log);
+    timings.total = started_at.elapsed();
+    let time_note = format!(
+        "time: {:.1} s in all; hashing {:.1} s; ExifTool {:.1} s; flushing to disk {:.1} s",
+        timings.total.as_secs_f64(),
+        timings.hashing.as_secs_f64(),
+        timings.exiftool.as_secs_f64(),
+        timings.flushing.as_secs_f64()
+    );
+    record.files = written;
+    let final_folder = match closed {
+        Ok((final_folder, folder_method)) => {
+            method_lines.push(format!("folder: {folder_method}"));
+            final_folder
+        }
+        Err((reason, in_use)) => {
+            let message = folder_message(written, in_use, &reason);
+            let notes = [
+                format!("rename methods: {}", method_lines.join("; ")),
+                time_note,
+                message.clone(),
+            ];
+            for text in notes {
+                let _ = log.record(&LogRecord::Note { time: local_now(), text });
+            }
             let _ = log.record(&LogRecord::Finish {
                 time: local_now(),
-                result: format!("failed: {reason}"),
+                result: format!("folder not renamed: {reason}"),
                 files_written: written,
             });
-            record.files = written;
+            record.folder_pending = true;
             recorder.record(&record);
-            return Outcome::Failed {
-                reason,
-                files_done: written,
-                log: Some(log.jsonl_path.clone()),
+            tracing::warn!("exported {written} files, but {}: {reason}", plan.incomplete_folder);
+            return Outcome::FolderNotRenamed {
+                files: written,
+                warnings,
+                log: log.jsonl_path.clone(),
+                message,
             };
         }
     };
-    let mut method_lines: Vec<String> = methods.iter().map(|(m, n)| format!("{m} ({n})")).collect();
-    method_lines.push(format!("folder: {folder_method}"));
-    timings.total = started_at.elapsed();
-    let notes = [
-        format!("rename methods: {}", method_lines.join("; ")),
-        format!(
-            "time: {:.1} s in all; hashing {:.1} s; ExifTool {:.1} s",
-            timings.total.as_secs_f64(),
-            timings.hashing.as_secs_f64(),
-            timings.exiftool.as_secs_f64()
-        ),
-    ];
-    for text in notes {
+    for text in [format!("rename methods: {}", method_lines.join("; ")), time_note] {
         let _ = log.record(&LogRecord::Note { time: local_now(), text });
     }
     let _ = log.record(&LogRecord::Finish {
@@ -694,7 +735,6 @@ pub fn run(
         result: "complete".into(),
         files_written: written,
     });
-    record.files = written;
     record.complete = true;
     record.finished = Some(local_now());
     recorder.record(&record);
@@ -706,6 +746,162 @@ pub fn run(
         log: log.jsonl_path.clone(),
         methods: method_lines,
         timings,
+    }
+}
+
+/// Gives the folder its final name (with the brief-lock retries, each logged), then flushes
+/// the folder and the archive root to disk where the drive supports it. On failure, returns
+/// the reason and whether it was a lock.
+fn close_folder(
+    folder: ExportFolder,
+    incomplete: PathBuf,
+    injected: bool,
+    guard: &ScansGuard,
+    log: &mut ExportLog,
+) -> Result<(PathBuf, String), (String, bool)> {
+    let mut retries = Vec::new();
+    let finished = if injected {
+        // A test: as if Explorer had the folder open through every retry.
+        drop(folder);
+        Err(FolderError::Io {
+            path: incomplete.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "in use (test)"),
+        })
+    } else {
+        folder.finish(|r: &Retry| retries.push((r.attempt, r.error.to_string())))
+    };
+    for (attempt, error) in retries {
+        let path = incomplete.display().to_string();
+        let _ = log.record(&LogRecord::Retry { time: local_now(), path, attempt, error });
+    }
+    let (final_folder, method) = match finished {
+        Ok(done) => done,
+        Err(e) => {
+            let in_use = matches!(&e, FolderError::Io { source, .. } if is_transient(source));
+            return Err((e.to_string(), in_use));
+        }
+    };
+    let parent = final_folder.parent().map(Path::to_path_buf);
+    let mut flushes = Vec::new();
+    for dir in std::iter::once(final_folder.clone()).chain(parent) {
+        flushes.push(match flush_folder(&dir, guard) {
+            Ok(FolderFlush::Flushed) => "flushed".to_string(),
+            Ok(FolderFlush::NotSupported) => "not supported by this drive".to_string(),
+            Err(e) => format!("could not be flushed ({e})"),
+        });
+    }
+    let text = format!(
+        "folder names flushed to disk: event folder {}; archive root {}",
+        flushes[0],
+        flushes.get(1).map_or("-", String::as_str)
+    );
+    let _ = log.record(&LogRecord::Note { time: local_now(), text });
+    Ok((final_folder, method.to_string()))
+}
+
+/// Finish: every file of an export was written and verified, and only the folder rename
+/// failed. Tries the folder rename again, and nothing else (the maintainer's request,
+/// 2026-12-04).
+#[derive(Debug, Clone)]
+pub struct FinishJob {
+    pub archive_root: PathBuf,
+    /// The event folder's final name.
+    pub folder: String,
+    /// The export's JSONL log.
+    pub log: PathBuf,
+    pub guard: ScansGuard,
+    /// The project's record of the export, updated and handed to the recorder.
+    pub record: ExportRecord,
+    /// For tests: the rename fails as if the folder were still in use.
+    pub fault: bool,
+}
+
+pub fn finish_folder(job: &FinishJob, mut recorder: impl Recorder) -> Outcome {
+    let fail = |reason: String| {
+        tracing::warn!("finishing the export of {} failed: {reason}", job.folder);
+        Outcome::Failed { reason, files_done: job.record.files, log: Some(job.log.clone()) }
+    };
+    let lines = match read_log(&job.log) {
+        Ok(l) => l,
+        Err(e) => return fail(format!("The processing log could not be read: {e}")),
+    };
+    let planned = lines.iter().find_map(|l| match l {
+        LogRecord::Start { files, .. } => Some(*files),
+        _ => None,
+    });
+    let written: Vec<&FileRecord> = lines
+        .iter()
+        .filter_map(|l| match l {
+            LogRecord::File(f) if f.result.starts_with("written") => Some(f.as_ref()),
+            _ => None,
+        })
+        .collect();
+    if planned != Some(written.len()) {
+        return fail(format!(
+            "Not every file of this export was written ({} of {}), so it can't be finished. Resume it instead.",
+            written.len(),
+            planned.unwrap_or_default()
+        ));
+    }
+    let warnings = written.iter().map(|f| f.warnings.len()).sum();
+    let folder = match ExportFolder::reopen(&job.archive_root, &job.folder, job.guard.clone()) {
+        Ok(f) => f,
+        Err(e) => return fail(format!("The export can't be finished: {e}")),
+    };
+    let mut log = match ExportLog::reopen(&job.log, &job.guard) {
+        Ok(l) => l,
+        Err(e) => return fail(format!("The processing log could not be opened: {e}")),
+    };
+    let _ = log.record(&LogRecord::Note {
+        time: local_now(),
+        text: "Finish: renaming the folder again".into(),
+    });
+    let incomplete = folder.incomplete_path().to_path_buf();
+    let mut record = job.record.clone();
+    record.files = written.len();
+    match close_folder(folder, incomplete, job.fault, &job.guard, &mut log) {
+        Ok((final_folder, method)) => {
+            let method_line = format!("folder: {method}");
+            let _ = log.record(&LogRecord::Note {
+                time: local_now(),
+                text: format!("rename methods: {method_line}"),
+            });
+            let _ = log.record(&LogRecord::Finish {
+                time: local_now(),
+                result: "complete".into(),
+                files_written: written.len(),
+            });
+            record.complete = true;
+            record.folder_pending = false;
+            record.finished = Some(local_now());
+            recorder.record(&record);
+            tracing::info!("finished the export to {}", final_folder.display());
+            Outcome::Finished {
+                folder: final_folder,
+                files: written.len(),
+                warnings,
+                log: log.jsonl_path.clone(),
+                methods: vec![method_line],
+                timings: Timings::default(),
+            }
+        }
+        Err((reason, in_use)) => {
+            let message = folder_message(written.len(), in_use, &reason);
+            let _ = log.record(&LogRecord::Note { time: local_now(), text: message.clone() });
+            let _ = log.record(&LogRecord::Finish {
+                time: local_now(),
+                result: format!("folder not renamed: {reason}"),
+                files_written: written.len(),
+            });
+            record.folder_pending = true;
+            recorder.record(&record);
+            Outcome::FolderNotRenamed {
+                files: written.len(),
+                warnings,
+                log: log.jsonl_path.clone(),
+                message,
+            }
+        }
     }
 }
 

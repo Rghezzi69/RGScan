@@ -65,6 +65,35 @@ Export.
   allows (the maintainer's request, 2026-12-03). The bundled ExifTool 13.64 was checked to
   write and read paths over 260 characters on Windows, and RGScan passes its
   `WindowsLongPath` option.
+- Milestone 4d, export in the window:
+  - **Validate** reads the archive again, shows the preview table with errors first, and
+    says what it found. **Export…** opens the export dialog: what will be written and
+    where, the errors (which block it), the warnings with one "I have checked these
+    warnings" tick, then the progress line with the file being written and Cancel, then the
+    result (files, warnings, time taken, Open folder) or why it stopped, with Resume.
+  - The dialog covers the window and editing is locked while it is open; RGScan will not
+    close while an export runs.
+  - The project file records the export as it starts and ends. An unfinished export is
+    offered again as **Resume export…** when the event is next opened.
+  - The events list shows exported (green ●), changed since export (⚠) and export
+    unfinished (orange ◐), from the project files, so without opening the events.
+  - Durability (the maintainer's request, 2026-12-04): each verified copy is flushed to
+    disk before its rename, and the event folder and archive root after the folder rename,
+    where the drive supports it (logged). The log's time line now includes the flushing.
+  - Folder in use (the maintainer's request, 2026-12-04): when every file is written and
+    verified but the folder rename still fails after the retries, the export is not a
+    failure. RGScan says "All N files exported and verified. The folder couldn't be renamed
+    because it's in use — close any windows showing it, then press Finish." **Finish**
+    tries only the folder rename. The project file records this state and Finish is offered
+    again on reopening.
+  - Project file version 3 also records that only the folder rename is left, and the plan's
+    fingerprint when last saved (for the events list). 0.5.0 is not released yet, so the
+    version number stays 3.
+
+### Changed
+
+- The export options (creator, copyright, file dates) now also count as a change to the
+  event's plan, so changing them in Settings shows "changed since export".
 
 ### Docs
 
@@ -76,6 +105,9 @@ Export.
 - SPECIFICATION §8.2 (path lengths during export) and §11 (`WindowsLongPath`, `-ec`).
 - SPECIFICATION §10.1 (the progress line), §10.3 (Resume after an unlogged rename) and §13
   (project file version 3).
+- SPECIFICATION §10.1 (flushing, the folder in use and Finish), §10.2 step 5 (flush before
+  the rename), §10.3 (Resume and Finish offered from the window), §12.1 (Validate, Export,
+  the dialog and the events-list icons) and §13 (the new project fields).
 
 ## [0.4.0] - 2026-12-03 (Phase 3)
 

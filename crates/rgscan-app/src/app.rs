@@ -9,7 +9,7 @@
 //! so a result that arrives after the user has moved on is dropped.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
@@ -39,6 +39,7 @@ use crate::event_view::{
 };
 use crate::exiftool_service::{ExifToolService, Status};
 
+mod exporting;
 mod forms;
 use crate::exit_reason;
 use crate::renderer;
@@ -116,8 +117,9 @@ pub struct App {
     validated: Option<Validated>,
     /// The scan folders, as listed last.
     events: Vec<EventFolder>,
-    /// The folders (by [`folder_key`]) that have a project file.
-    in_progress: HashSet<String>,
+    /// The events list status of the folders (by [`folder_key`]) that have a project file:
+    /// 1 in progress, 2 exported, 3 changed since export, 4 export unfinished.
+    statuses: HashMap<String, i32>,
     listing: u64,
     /// The event that is open (or opening), by its folder.
     open: Option<PathBuf>,
@@ -140,6 +142,11 @@ pub struct App {
     table_mode: bool,
     /// The preview table's last reported view height.
     table_view_height: f32,
+    /// The export dialog, while it is open (editing is locked).
+    export: Option<exporting::Session>,
+    export_checks: u64,
+    /// Validate was pressed for the open event: its result is shown above the photos.
+    validate_note: bool,
 }
 
 /// What `main` hands to the app.
@@ -238,7 +245,7 @@ impl App {
             validation: 0,
             validated: None,
             events: Vec::new(),
-            in_progress: HashSet::new(),
+            statuses: HashMap::new(),
             listing: 0,
             open: None,
             opening: 0,
@@ -252,6 +259,9 @@ impl App {
             drafts: forms::Drafts::default(),
             table_mode: false,
             table_view_height: 0.0,
+            export: None,
+            export_checks: 0,
+            validate_note: false,
         };
         APP.with(|a| *a.borrow_mut() = Some(Rc::new(RefCell::new(app))));
 
@@ -300,6 +310,7 @@ impl App {
         window.on_table_pressed(|p, c, s| with_app(move |app| app.table_pressed(p, c, s)));
         window.on_table_sort(|c| with_app(move |app| app.table_sort(c)));
         App::install_forms(window);
+        App::install_export(window);
 
         with_app(|app| {
             app.show_notices();
@@ -437,15 +448,15 @@ impl App {
                 tracing::warn!("listing {}: {e}", root.display());
                 format!("The scans root could not be read: {e}. If it is on an external drive, check that the drive is connected, then press Refresh.")
             });
-            let mut in_progress = HashSet::new();
+            let mut statuses = HashMap::new();
             let mut problems = Vec::new();
             if let Some(store) = store {
                 match store.index() {
                     Ok(index) => {
-                        in_progress = index
+                        statuses = index
                             .projects
                             .iter()
-                            .map(|(_, p)| folder_key(&p.source.folder))
+                            .map(|(_, p)| (folder_key(&p.source.folder), exporting::list_status(p)))
                             .collect();
                         for (path, e) in index.unreadable {
                             tracing::warn!("unreadable project file {}: {e}", path.display());
@@ -468,7 +479,7 @@ impl App {
                 if generation != app.listing {
                     return;
                 }
-                app.in_progress = in_progress;
+                app.statuses = statuses;
                 for p in problems {
                     app.add_notice(p);
                 }
@@ -516,7 +527,7 @@ impl App {
             .iter()
             .map(|e| EventRow {
                 name: e.name.as_str().into(),
-                status: i32::from(self.in_progress.contains(&folder_key(&e.name))),
+                status: self.statuses.get(&folder_key(&e.name)).copied().unwrap_or(0),
             })
             .collect();
         w.set_events(ModelRc::new(VecModel::from(model)));
@@ -528,6 +539,7 @@ impl App {
         self.open = None;
         self.opening += 1;
         self.view = None;
+        self.validate_note = false;
         if let Some(workers) = &self.workers {
             workers.set_thumbs(self.opening, Vec::new());
         }
@@ -740,7 +752,14 @@ impl App {
         w.set_photos_message(
             if view.len() == 0 { "This folder has no JPEG, TIFF or PNG scans." } else { "" }.into(),
         );
+        // Exported events: "changed since export" with today's settings.
+        if view.export.is_some() {
+            let status = exporting::list_status(&view.project_file());
+            self.statuses.insert(folder_key(&view.loaded.folder.name), status);
+            self.show_event_rows();
+        }
         self.view = Some(view);
+        self.validate_note = false;
         self.drafts = forms::Drafts::default();
         self.show_event_form();
         w.invoke_grid_scroll_to(0.0);
@@ -793,6 +812,11 @@ impl App {
         let (errors, warnings) = view.issue_counts();
         w.set_checks_text(checks_text(errors, warnings).into());
         w.set_checks_state(if errors > 0 { 2 } else { i32::from(warnings > 0) });
+        if self.validate_note {
+            w.set_photos_message(App::validate_text(errors, warnings).into());
+        }
+        w.set_export_label(exporting::export_label(view.export.as_ref(), view.archive()).into());
+        w.set_can_export(view.project.can_update && view.len() > 0);
         let selection_has_anchor = view.selection.selected().iter().any(|&p| view.has_anchor(p));
         w.set_selection_has_anchor(selection_has_anchor);
         self.show_checks();
@@ -998,6 +1022,9 @@ impl App {
 
     /// Applies an edit to the selection, keeps the same photos selected, and saves.
     fn edit(&mut self, f: impl FnOnce(&mut Arrangement, &BTreeSet<usize>) -> bool) {
+        if self.exporting() {
+            return;
+        }
         let Some(view) = self.view.as_mut() else { return };
         if !view.project.can_update {
             return;
@@ -1028,11 +1055,20 @@ impl App {
             w.set_save_state("Not saved: choose the archive root in Settings".into());
             return;
         };
+        let project = view.project_file();
+        // Exported, changed since, unfinished: shown in the events list as it changes.
+        let status = exporting::list_status(&project);
+        let key = folder_key(&view.loaded.folder.name);
+        if status != 1 && self.statuses.get(&key) != Some(&status) {
+            self.statuses.insert(key, status);
+            self.show_event_rows();
+        }
+        let Some(view) = self.view.as_ref() else { return };
         let job = SaveJob {
             event: view.loaded.folder.path.clone(),
             folder_name: view.loaded.folder.name.clone(),
             path: view.project.path.clone(),
-            project: view.project_file(),
+            project,
             store: ProjectStore::new(archive, self.guard.clone()),
             source_dir: view.loaded.folder.path.clone(),
             scans_root: scans.clone(),
@@ -1065,7 +1101,10 @@ impl App {
                 view.project.path = Some(path.clone());
                 view.project.id = Some(id.clone());
             }
-            if self.in_progress.insert(folder_key(&name)) {
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                self.statuses.entry(folder_key(&name))
+            {
+                e.insert(1);
                 self.show_event_rows();
             }
         }
@@ -1133,6 +1172,10 @@ impl App {
     /// The window's close button: asks first while changes are unsaved.
     fn close_requested(&mut self) -> slint::CloseRequestResponse {
         // Typed text is saved now; saves on their way finish before RGScan exits.
+        if self.export_running() {
+            self.close_while_exporting();
+            return slint::CloseRequestResponse::KeepWindowShown;
+        }
         self.flush_edits();
         let unsaved = self.pending.unsaved();
         if unsaved.is_empty() {
@@ -1189,6 +1232,8 @@ impl App {
                     self.open_preview(pos);
                 }
             }
+            "validate" => self.validate_event(),
+            "export" => self.open_export(),
             "delete-anchor" => {
                 self.drafts.anchor = None;
                 self.edit(|a, sel| a.remove_anchors(sel));

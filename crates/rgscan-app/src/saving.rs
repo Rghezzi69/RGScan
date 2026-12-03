@@ -332,6 +332,7 @@ mod tests {
                 event: None,
                 dating: None,
                 export: None,
+                plan_fingerprint: None,
             },
             store: s.store.clone(),
             source_dir: s.source.clone(),

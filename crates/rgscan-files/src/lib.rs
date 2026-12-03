@@ -12,6 +12,7 @@
 
 pub mod archive;
 pub mod dirs;
+pub mod durable;
 pub mod export_folder;
 pub mod export_log;
 pub mod guard;

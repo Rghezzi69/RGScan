@@ -226,6 +226,7 @@ mod tests {
                     event: None,
                     dating: None,
                     export: None,
+                    plan_fingerprint: None,
                 };
                 let (path, create) = match found {
                     Some((path, _)) => (path, false),

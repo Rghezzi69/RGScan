@@ -159,6 +159,9 @@ impl App {
 
     /// Something was typed in one of the event's fields.
     fn event_text(&mut self, field: &str, text: &str) {
+        if self.exporting() {
+            return;
+        }
         let Some(w) = self.window.upgrade() else { return };
         let f = w.global::<EventForm>();
         let Some(view) = self.view.as_mut() else { return };
@@ -254,6 +257,9 @@ impl App {
     }
 
     fn accuracy_toggled(&mut self) {
+        if self.exporting() {
+            return;
+        }
         let Some(w) = self.window.upgrade() else { return };
         let checked = w.global::<EventForm>().get_accuracy_note();
         let Some(view) = self.view.as_mut() else { return };
@@ -472,6 +478,7 @@ impl App {
         let Some(w) = self.window.upgrade() else { return false };
         let f = w.global::<SettingsForm>();
         let s = &mut self.settings;
+        let export_before = (s.creator.clone(), s.copyright.clone(), s.set_file_dates);
         let before = (s.default_time, s.template.clone(), s.front_versions, s.write_iptc_iim);
         if let Ok(Some(t)) = time_from(&f.get_default_time()) {
             s.default_time = t;
@@ -490,7 +497,12 @@ impl App {
         s.write_iptc_iim = f.get_iptc_iim();
         let changed =
             before != (s.default_time, s.template.clone(), s.front_versions, s.write_iptc_iim);
-        if changed && let Some(view) = self.view.as_mut() {
+        // The export options change the export plan (and so "changed since export").
+        let export_changed =
+            export_before != (s.creator.clone(), s.copyright.clone(), s.set_file_dates);
+        if (changed || export_changed)
+            && let Some(view) = self.view.as_mut()
+        {
             view.set_rules(Rules::from_settings(&self.settings));
             self.refresh_grid();
         }

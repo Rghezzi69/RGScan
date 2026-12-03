@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use rgscan_core::naming::INCOMPLETE_SUFFIX;
 use rgscan_core::validate::ArchiveState;
 
 /// Whether the archive event folder `folder` exists under `archive_root`, and the names in it.
@@ -39,10 +40,18 @@ fn read(archive_root: &Path, folder: &str) -> Result<ArchiveState, String> {
     if folder.is_empty() {
         return Ok(ArchiveState::default());
     }
+    let incomplete_name = format!("{folder}{INCOMPLETE_SUFFIX}");
+    let incomplete_exists = match fs::symlink_metadata(archive_root.join(&incomplete_name)) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(describe(&incomplete_name, &e)),
+    };
     let path = archive_root.join(folder);
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ArchiveState::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(ArchiveState { incomplete_exists, ..ArchiveState::default() });
+        }
         Err(e) => return Err(describe(folder, &e)),
     };
     let mut files = Vec::new();
@@ -54,7 +63,7 @@ fn read(archive_root: &Path, folder: &str) -> Result<ArchiveState, String> {
         }
         files.sort();
     }
-    Ok(ArchiveState { folder_exists: true, files, unreadable: None })
+    Ok(ArchiveState { folder_exists: true, files, unreadable: None, incomplete_exists })
 }
 
 fn describe(what: &str, e: &io::Error) -> String {
@@ -87,7 +96,8 @@ mod tests {
             ArchiveState {
                 folder_exists: true,
                 files: vec!["a.jpg".into(), "b.jpg".into()],
-                unreadable: None
+                unreadable: None,
+                incomplete_exists: false,
             }
         );
 
@@ -95,6 +105,16 @@ mod tests {
         fs::write(root.join("2010 Trip"), b"x").unwrap();
         let file = read_archive_folder(root, "2010 Trip");
         assert_eq!(file, ArchiveState { folder_exists: true, ..ArchiveState::default() });
+    }
+
+    #[test]
+    fn an_unfinished_export_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("2009 Trip.rgscan-incomplete")).unwrap();
+        let state = read_archive_folder(root, "2009 Trip");
+        assert_eq!(state, ArchiveState { incomplete_exists: true, ..ArchiveState::default() });
+        assert!(!read_archive_folder(root, "2010 Trip").incomplete_exists);
     }
 
     /// The maintainer's decision (2026-12-03): an archive root that is missing or cannot be

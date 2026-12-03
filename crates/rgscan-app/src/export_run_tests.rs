@@ -244,6 +244,7 @@ fn a_failure_at_every_step_stops_cleanly_and_resume_finishes() {
         Step::Verify,
         Step::SourceUnchanged,
         Step::HashCopy,
+        Step::Flush,
         Step::Rename,
         Step::SourceStillUnchanged,
         Step::Log,
@@ -375,6 +376,158 @@ fn cancel_stops_after_the_current_file_and_resume_finishes() {
     tool.close();
 }
 
+fn finish_job(lib: &Library, log: &Path, record: &ExportRecord, fault: bool) -> FinishJob {
+    FinishJob {
+        archive_root: lib.archive.clone(),
+        folder: DONE.into(),
+        log: log.to_path_buf(),
+        guard: ScansGuard::new(Some(lib.scans_root.clone())),
+        record: record.clone(),
+        fault,
+    }
+}
+
+/// The maintainer's request (2026-12-04): every file written and verified, but the folder
+/// can't be renamed (in use). Not a failure: the project records it, and Finish renames the
+/// folder and does nothing else.
+#[test]
+fn a_folder_in_use_is_finished_later() {
+    let lib = library();
+    let mut tool = start_tool();
+    let mut job = job_for(&lib, &mut tool, &[]);
+    let before = snapshot(&lib.scans_root);
+    job.fault = Some(Fault { file: 0, step: Step::FolderRename, crash: false });
+    let (outcome, records, _) = run_job(&job, &mut tool);
+    let Outcome::FolderNotRenamed { files, log, message, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(files, 6);
+    assert_eq!(
+        message,
+        "All 6 files exported and verified. The folder couldn't be renamed because it's in use — close any windows showing it, then press Finish."
+    );
+    let record = records.last().unwrap().clone();
+    assert!(record.folder_pending && !record.complete && record.files == 6, "{record:?}");
+    assert_eq!(
+        rgscan_core::project::export_status(Some(&record), &job.plan.fingerprint),
+        rgscan_core::project::ExportStatus::FolderPending
+    );
+    let incomplete = lib.archive.join(INCOMPLETE);
+    assert_eq!(names_in(&incomplete).len(), 6, "every file is there");
+    assert!(!lib.archive.join(DONE).exists());
+    let last = read_log(&log).unwrap().pop();
+    let noted = matches!(&last,
+        Some(LogRecord::Finish { result, files_written: 6, .. }) if result.starts_with("folder not renamed"));
+    assert!(noted, "{last:?}");
+
+    // Still in use: Finish says so again and changes nothing.
+    let mut saved = Vec::new();
+    let again = finish_folder(&finish_job(&lib, &log, &record, true), |r: &ExportRecord| {
+        saved.push(r.clone())
+    });
+    assert!(matches!(again, Outcome::FolderNotRenamed { files: 6, .. }), "{again:?}");
+    assert!(saved.last().unwrap().folder_pending);
+    assert!(incomplete.is_dir());
+
+    // Finish: only the folder rename. The files are not written again.
+    let modified: Vec<_> = fs::read_dir(&incomplete)
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().modified().unwrap())
+        .collect();
+    let mut saved = Vec::new();
+    let done = finish_folder(&finish_job(&lib, &log, &record, false), |r: &ExportRecord| {
+        saved.push(r.clone())
+    });
+    let Outcome::Finished { folder, files: 6, .. } = done else { panic!("{done:?}") };
+    assert_eq!(folder, lib.archive.join(DONE));
+    assert!(!incomplete.exists());
+    let after: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().modified().unwrap())
+        .collect();
+    assert_eq!(after, modified, "the files were not touched");
+    let finished = saved.last().unwrap();
+    assert!(finished.complete && !finished.folder_pending && finished.finished.is_some());
+    let lines = read_log(&log).unwrap();
+    let complete = matches!(lines.last(),
+        Some(LogRecord::Finish { result, files_written: 6, .. }) if result == "complete");
+    assert!(complete, "{lines:?}");
+    assert!(lines.iter().any(
+        |l| matches!(l, LogRecord::Note { text, .. } if text.starts_with("folder names flushed to disk"))
+    ));
+    assert_eq!(snapshot(&lib.scans_root), before);
+    tool.close();
+}
+
+/// Finish refuses an export that did not write every file (that needs Resume).
+#[test]
+fn finish_needs_every_file_written() {
+    let lib = library();
+    let mut tool = start_tool();
+    let mut job = job_for(&lib, &mut tool, &[]);
+    job.fault = Some(Fault { file: 3, step: Step::Write, crash: false });
+    let (Outcome::Failed { log: Some(log), .. }, records, _) = run_job(&job, &mut tool) else {
+        panic!()
+    };
+    let outcome = finish_folder(
+        &finish_job(&lib, &log, records.last().unwrap(), false),
+        |_: &ExportRecord| {},
+    );
+    let refused = matches!(outcome, Outcome::Failed { ref reason, .. } if reason.contains("Resume it instead"));
+    assert!(refused, "{outcome:?}");
+    assert!(lib.archive.join(INCOMPLETE).is_dir());
+    tool.close();
+}
+
+/// A real lock on Windows: a file in the folder held open without sharing, as a viewer
+/// might. The rename is retried, then reported as "in use"; Finish works once it is closed.
+#[cfg(windows)]
+#[test]
+fn a_real_lock_on_the_folder() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lib = library();
+    let mut tool = start_tool();
+    let job = job_for(&lib, &mut tool, &[]);
+    let incomplete = lib.archive.join(INCOMPLETE);
+    let lock = std::cell::RefCell::new(None);
+    let outcome = run(
+        &job,
+        &mut tool,
+        &AtomicBool::new(false),
+        |p: &Progress| {
+            // Before the last file, open the first one (already placed) with no sharing.
+            if p.file == 6 {
+                let held = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(incomplete.join("2003-01 Été à Nouméa 0001.jpg"))
+                    .unwrap();
+                *lock.borrow_mut() = Some(held);
+            }
+        },
+        |_: &ExportRecord| {},
+    );
+    let Outcome::FolderNotRenamed { log, message, .. } = outcome else { panic!("{outcome:?}") };
+    assert!(message.contains("because it's in use"), "{message}");
+    let retries =
+        read_log(&log).unwrap().iter().filter(|l| matches!(l, LogRecord::Retry { .. })).count();
+    assert_eq!(retries, 5, "each retry is logged");
+    drop(lock.borrow_mut().take());
+    let record = ExportRecord {
+        folder: DONE.into(),
+        plan_fingerprint: job.plan.fingerprint.clone(),
+        log: log.file_name().unwrap().to_string_lossy().into_owned(),
+        started: "t".into(),
+        finished: None,
+        complete: false,
+        files: 6,
+        folder_pending: true,
+    };
+    let done = finish_folder(&finish_job(&lib, &log, &record, false), |_: &ExportRecord| {});
+    assert!(matches!(done, Outcome::Finished { files: 6, .. }), "{done:?}");
+    tool.close();
+}
+
 #[test]
 fn progress_reads_well() {
     let p = |remaining: Option<u64>| Progress {
@@ -491,12 +644,13 @@ fn time_realistic_scans() {
     let Outcome::Finished { files, timings, .. } = outcome else { panic!("{outcome:?}") };
     let per = |d: Duration| d.as_secs_f64() * 1000.0 / files as f64;
     println!(
-        "exported {files} files in {:.1} s: {:.0} ms per file (hashing {:.0} ms, ExifTool {:.0} ms, other {:.0} ms)",
+        "exported {files} files in {:.1} s: {:.0} ms per file (hashing {:.0} ms, ExifTool {:.0} ms, flushing {:.0} ms, other {:.0} ms)",
         timings.total.as_secs_f64(),
         per(timings.total),
         per(timings.hashing),
         per(timings.exiftool),
-        per(timings.total - timings.hashing - timings.exiftool),
+        per(timings.flushing),
+        per(timings.total - timings.hashing - timings.exiftool - timings.flushing),
     );
     tool.close();
 }

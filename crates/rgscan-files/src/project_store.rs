@@ -193,6 +193,7 @@ mod tests {
             event: None,
             dating: None,
             export: None,
+            plan_fingerprint: None,
         }
     }
 

@@ -166,6 +166,11 @@ pub struct ProjectFile {
     /// The event's last export, finished or not (version 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<ExportRecord>,
+    /// The fingerprint of the event's export plan when the file was saved (version 3), kept
+    /// once the event has been exported: the events list compares it with the export's to
+    /// show "changed since export" without opening the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_fingerprint: Option<String>,
 }
 
 /// An event's last export (SPECIFICATION §10.3).
@@ -187,6 +192,11 @@ pub struct ExportRecord {
     pub complete: bool,
     /// The files written so far.
     pub files: usize,
+    /// Every file is written and verified, but the folder could not be given its final name
+    /// (it was in use, for example): Finish renames it (the maintainer's request,
+    /// 2026-12-04).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder_pending: bool,
 }
 
 /// Where an event stands with export, for the events list.
@@ -195,6 +205,8 @@ pub enum ExportStatus {
     NotExported,
     /// Started and not finished: it can be resumed if the plan is unchanged.
     Incomplete,
+    /// Every file written and verified; only the folder's final name is missing (Finish).
+    FolderPending,
     Exported,
     /// Exported, and changed since (SPECIFICATION §10.3).
     ChangedSinceExport,
@@ -204,6 +216,7 @@ pub enum ExportStatus {
 pub fn export_status(record: Option<&ExportRecord>, fingerprint: &str) -> ExportStatus {
     match record {
         None => ExportStatus::NotExported,
+        Some(r) if !r.complete && r.folder_pending => ExportStatus::FolderPending,
         Some(r) if !r.complete => ExportStatus::Incomplete,
         Some(r) if r.plan_fingerprint == fingerprint => ExportStatus::Exported,
         Some(_) => ExportStatus::ChangedSinceExport,
@@ -401,6 +414,7 @@ mod tests {
             event: None,
             dating: None,
             export: None,
+            plan_fingerprint: None,
         };
         let back = ProjectFile::from_json(p.to_json().as_bytes()).unwrap();
         assert_eq!(back, p);
@@ -420,12 +434,15 @@ mod tests {
             finished: complete.then(|| "t2".to_string()),
             complete,
             files: 1,
+            folder_pending: false,
         };
         assert_eq!(export_status(None, "aaa"), ExportStatus::NotExported);
         assert_eq!(export_status(Some(&record(false)), "aaa"), ExportStatus::Incomplete);
         assert_eq!(export_status(Some(&record(true)), "aaa"), ExportStatus::Exported);
         assert_eq!(export_status(Some(&record(true)), "bbb"), ExportStatus::ChangedSinceExport);
         assert_eq!(export_status(Some(&record(false)), "bbb"), ExportStatus::Incomplete);
+        let pending = ExportRecord { folder_pending: true, ..record(false) };
+        assert_eq!(export_status(Some(&pending), "bbb"), ExportStatus::FolderPending);
     }
 
     #[test]
@@ -481,7 +498,9 @@ mod tests {
                 finished: None,
                 complete: false,
                 files: 3,
+                folder_pending: true,
             }),
+            plan_fingerprint: Some("cd34".into()),
         };
         let text = p.to_json();
         assert!(text.contains(r#""complete": false"#), "{text}");

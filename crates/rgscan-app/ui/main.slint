@@ -4,7 +4,8 @@
 // events list and the suggested name and date. Phase 2: the thumbnail grid (ordering,
 // exclusion, rotation), the large preview, and the selected photo's details. Phase 3: the event
 // panel, the selected photo's anchor and existing-date choice, the Settings dialog's dating,
-// naming and metadata options, the preview table, and the error and warning counts.
+// naming and metadata options, the preview table, and the error and warning counts. Phase 4:
+// Validate, Export and the export dialog, and the export status in the events list.
 
 import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 
@@ -14,7 +15,8 @@ global Colours {
     out property <color> ok: #0f7b0f;
 }
 
-// One scan folder in the events list. status: 0 new, 1 in progress (it has a project file).
+// One scan folder in the events list. status: 0 new, 1 in progress (it has a project file),
+// 2 exported, 3 changed since export, 4 export unfinished (Phase 4d).
 export struct EventRow {
     name: string,
     status: int,
@@ -178,6 +180,34 @@ export global SettingsForm {
     callback edited();
 }
 
+// The export dialog (Phase 4d). stage: 0 closed, 1 checking, 2 a question or a result with
+// buttons, 3 running. Editing is locked while it is open.
+export global ExportForm {
+    in property <int> stage;
+    in property <string> title;
+    in property <string> text;
+    in property <[string]> errors;
+    in property <[string]> warnings;
+    // More than are listed.
+    in property <string> more-warnings;
+    in-out property <bool> warnings-checked;
+    // The main button: "Export", "Resume", "Finish" or "Resume…"; none if empty.
+    in property <string> action;
+    in property <bool> can-open-folder;
+    // While running: "File 123 of 512 · about 4 min left", the file, and how far (0–1).
+    in property <string> progress;
+    in property <string> file-name;
+    in property <float> fraction;
+    in property <bool> cancelling;
+    in property <string> note;
+    // The other button: "Cancel" before anything is done, "Close" after.
+    in property <string> close-label: "Close";
+    callback act();
+    callback cancel();
+    callback close();
+    callback open-folder();
+}
+
 // Grid tile pitch and size, shared with Rust (keep in step with the constants in
 // event_view.rs).
 export global GridMetrics {
@@ -202,21 +232,24 @@ component Note inherits Text {
 }
 
 // An event's status, drawn rather than taken from a font (the default font lacks most
-// symbols). New: an empty circle. In progress: half filled.
+// symbols). New: an empty circle. In progress: half filled. Exported: filled green. Export
+// unfinished: half filled orange. (Changed since export is a warning sign: EventStatus.)
 component StatusDot inherits Rectangle {
     in property <int> status;
     width: 10px;
     height: 10px;
     border-radius: 5px;
     border-width: 1.5px;
-    border-color: Palette.foreground.with-alpha(0.6);
-    background: transparent;
+    border-color: root.status == 2 ? Colours.ok
+        : root.status == 4 ? Colours.warning
+        : Palette.foreground.with-alpha(0.6);
+    background: root.status == 2 ? Colours.ok : transparent;
     clip: true;
-    if root.status == 1: Rectangle {
+    if root.status == 1 || root.status == 4: Rectangle {
         x: 0;
         width: parent.width / 2;
         height: parent.height;
-        background: Palette.foreground.with-alpha(0.6);
+        background: root.status == 4 ? Colours.warning : Palette.foreground.with-alpha(0.6);
     }
 }
 
@@ -234,6 +267,30 @@ component WarningSign inherits Rectangle {
     }
     Rectangle { x: 7px; y: 4px; width: 2px; height: 5px; background: white; }
     Rectangle { x: 7px; y: 10.5px; width: 2px; height: 2px; background: white; }
+}
+
+// An event's status in the events list. status: 0 new, 1 in progress, 2 exported, 3 changed
+// since export, 4 export unfinished.
+component EventStatus inherits Rectangle {
+    in property <int> status;
+    width: 16px;
+    height: 14px;
+    if root.status == 3: WarningSign { }
+    if root.status != 3: StatusDot {
+        x: 3px;
+        y: 2px;
+        status: root.status;
+    }
+}
+
+global StatusNames {
+    public pure function of(status: int) -> string {
+        return status == 1 ? "in progress"
+            : status == 2 ? "exported"
+            : status == 3 ? "changed since export"
+            : status == 4 ? "export unfinished"
+            : "new";
+    }
 }
 
 // A small label on a tile: "b" for a back, the rotation.
@@ -782,6 +839,151 @@ component CloseQuestion inherits Rectangle {
     }
 }
 
+// A short scrolling list of errors or warnings in the export dialog.
+component IssueList inherits Rectangle {
+    in property <[string]> items;
+    in property <bool> error;
+    height: min(list.preferred-height, 170px);
+    border-width: 1px;
+    border-color: Palette.border;
+    border-radius: 4px;
+    ScrollView {
+        content-width: self.visible-width;
+        list := VerticalLayout {
+            padding: 6px;
+            spacing: 3px;
+            for item in root.items: Text {
+                text: item;
+                wrap: word-wrap;
+                color: root.error ? Colours.error : Palette.foreground;
+            }
+        }
+    }
+}
+
+// Export: what will be written, errors and warnings (one tick for all warnings), progress
+// with Cancel, and the result (ROADMAP Phase 4d).
+component ExportDialog inherits Rectangle {
+    background: #00000066;
+    TouchArea { }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && ExportForm.stage != 3) {
+                ExportForm.close();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    init => { keys.focus(); }
+
+    Rectangle {
+        width: min(640px, root.width - 32px);
+        height: min(layout.preferred-height, root.height - 32px);
+        border-radius: 8px;
+        background: Palette.alternate-background;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000055;
+        accessible-role: groupbox;
+        accessible-label: ExportForm.title;
+
+        layout := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            Text {
+                text: ExportForm.title;
+                font-size: 1.15rem;
+                font-weight: 600;
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            if ExportForm.text != "": Text {
+                text: ExportForm.text;
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            if ExportForm.errors.length > 0: Text {
+                text: ExportForm.errors.length == 1 ? "1 error to fix before export:"
+                    : ExportForm.errors.length + " errors to fix before export:";
+                font-weight: 600;
+                color: Colours.error;
+            }
+            if ExportForm.errors.length > 0: IssueList {
+                items: ExportForm.errors;
+                error: true;
+            }
+            if ExportForm.warnings.length > 0: Text {
+                text: "Warnings to check:";
+                font-weight: 600;
+                color: Colours.warning;
+            }
+            if ExportForm.warnings.length > 0: IssueList { items: ExportForm.warnings; }
+            if ExportForm.more-warnings != "": Note { text: ExportForm.more-warnings; }
+            if ExportForm.stage == 2 && ExportForm.action != "" && ExportForm.errors.length == 0
+                && ExportForm.warnings.length > 0: CheckBox {
+                text: "I have checked these warnings";
+                checked <=> ExportForm.warnings-checked;
+            }
+            if ExportForm.stage == 3: VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: ExportForm.progress;
+                    color: Palette.foreground;
+                }
+                Text {
+                    text: ExportForm.file-name;
+                    overflow: elide;
+                    color: Palette.foreground.with-alpha(0.7);
+                }
+                Rectangle {
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Palette.foreground.with-alpha(0.12);
+                    clip: true;
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * clamp(ExportForm.fraction, 0, 1);
+                        background: Palette.accent-background;
+                    }
+                }
+            }
+            if ExportForm.note != "": Text {
+                text: ExportForm.note;
+                wrap: word-wrap;
+                color: Colours.warning;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                if ExportForm.stage == 2 && ExportForm.can-open-folder: Button {
+                    text: "Open folder";
+                    clicked => { ExportForm.open-folder(); }
+                }
+                if ExportForm.stage == 3: Button {
+                    text: ExportForm.cancelling ? "Stopping after this file…" : "Cancel";
+                    enabled: !ExportForm.cancelling;
+                    clicked => { ExportForm.cancel(); }
+                }
+                if ExportForm.stage == 1 || ExportForm.stage == 2: Button {
+                    text: ExportForm.close-label;
+                    clicked => { ExportForm.close(); }
+                }
+                if ExportForm.stage == 2 && ExportForm.action != "": Button {
+                    text: ExportForm.action;
+                    primary: true;
+                    enabled: ExportForm.errors.length == 0
+                        && (ExportForm.warnings.length == 0 || ExportForm.warnings-checked);
+                    clicked => { ExportForm.act(); }
+                }
+            }
+        }
+    }
+}
+
 // The scan folders, with their status. Click one to open it.
 component EventsPane inherits Rectangle {
     in property <[EventRow]> events;
@@ -838,7 +1040,7 @@ component EventsPane inherits Rectangle {
                 background: i == root.selected ? Palette.selection-background
                     : row-touch.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
                 accessible-role: list-item;
-                accessible-label: event.name + (event.status == 1 ? ", in progress" : ", new");
+                accessible-label: event.name + ", " + StatusNames.of(event.status);
                 accessible-item-selected: i == root.selected;
                 accessible-action-default => { root.open-event(i); }
                 HorizontalLayout {
@@ -847,7 +1049,7 @@ component EventsPane inherits Rectangle {
                     spacing: 8px;
                     VerticalLayout {
                         alignment: center;
-                        StatusDot { status: event.status; }
+                        EventStatus { status: event.status; }
                     }
                     Text {
                         text: event.name;
@@ -862,20 +1064,22 @@ component EventsPane inherits Rectangle {
                 }
             }
         }
-        HorizontalLayout {
+        // The key, in three lines to fit the pane.
+        for line in [[0, 1, 2], [3], [4]]: HorizontalLayout {
             alignment: start;
-            spacing: 6px;
-            VerticalLayout {
-                alignment: center;
-                StatusDot { status: 0; }
+            spacing: 4px;
+            for status in line: HorizontalLayout {
+                spacing: 4px;
+                padding-right: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    EventStatus { status: status; }
+                }
+                Note {
+                    text: StatusNames.of(status);
+                    wrap: no-wrap;
+                }
             }
-            Note { text: "new"; }
-            Rectangle { width: 8px; }
-            VerticalLayout {
-                alignment: center;
-                StatusDot { status: 1; }
-            }
-            Note { text: "in progress"; }
         }
     }
 }
@@ -1609,6 +1813,9 @@ export component MainWindow inherits Window {
     in property <[DetailRow]> ignored-rows;
     // Any selected photo has an anchor (for "Delete anchor").
     in property <bool> selection-has-anchor;
+    // Export (Phase 4d): "Export…", "Resume export…" or "Finish export…".
+    in property <string> export-label: "Export…";
+    in property <bool> can-export;
 
     // The preview table, shown instead of the grid.
     in property <bool> table-mode;
@@ -1671,7 +1878,8 @@ export component MainWindow inherits Window {
     // show-photo-menu.
     callback grid-context(index: int, x: length, y: length);
     // Toolbar and menu commands: "exclude", "rotate-right", "rotate-left", "rotate-180",
-    // "rotate-reset", the same with "-all", "undo", "redo", "preview", "delete-anchor".
+    // "rotate-reset", the same with "-all", "undo", "redo", "preview", "delete-anchor",
+    // "validate", "export".
     callback command(name: string);
     // Thumbnails (false) or the preview table (true).
     callback show-table(on: bool);
@@ -1705,7 +1913,7 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(event) => {
-            if (root.dialog-open || root.close-question-open) {
+            if (root.dialog-open || root.close-question-open || ExportForm.stage != 0) {
                 return reject;
             }
             if (event.text == Key.F5) {
@@ -1820,8 +2028,20 @@ export component MainWindow inherits Window {
                             Rectangle { horizontal-stretch: 1; }
                             if root.event-open: Text {
                                 text: root.selection-text;
+                                overflow: elide;
                                 vertical-alignment: center;
                                 color: Palette.foreground.with-alpha(0.7);
+                            }
+                            if root.event-open: Rectangle { width: 6px; }
+                            if root.event-open: Button {
+                                text: "Validate";
+                                clicked => { root.command("validate"); keys.focus(); }
+                            }
+                            if root.event-open: Button {
+                                text: root.export-label;
+                                primary: true;
+                                enabled: root.can-export;
+                                clicked => { root.command("export"); }
                             }
                         }
                         if root.event-open && root.grid-count > 0: HorizontalLayout {
@@ -2125,6 +2345,11 @@ export component MainWindow inherits Window {
         edited => { root.dialog-edited(); }
         ok => { root.dialog-ok(); }
         cancel => { root.dialog-cancel(); }
+    }
+
+    if ExportForm.stage != 0: ExportDialog {
+        width: root.width;
+        height: root.height;
     }
 
     if root.close-question-open: CloseQuestion {

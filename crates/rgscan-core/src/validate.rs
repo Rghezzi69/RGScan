@@ -32,6 +32,9 @@ pub struct ArchiveState {
     /// access denied, …). Nothing is then known about it, so export is blocked (the
     /// maintainer's decision, 2026-12-03).
     pub unreadable: Option<String>,
+    /// True if an unfinished export of the event is in the archive
+    /// (`<folder>.rgscan-incomplete`): Export then offers Resume or Finish.
+    pub incomplete_exists: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

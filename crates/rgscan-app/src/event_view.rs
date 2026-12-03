@@ -102,6 +102,8 @@ pub struct Rules {
     pub archive_root: String,
     /// The IPTC-IIM option: values too long for it are warned about.
     pub iptc_iim: bool,
+    /// The settings the export plan uses (creator, copyright, file dates, …).
+    pub export: ExportOptions,
 }
 
 impl Rules {
@@ -116,6 +118,13 @@ impl Rules {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             iptc_iim: s.write_iptc_iim,
+            export: ExportOptions {
+                default_time: s.default_time,
+                creator: s.creator.clone(),
+                copyright: s.copyright.clone(),
+                set_file_dates: s.set_file_dates,
+                write_iptc_iim: s.write_iptc_iim,
+            },
         }
     }
 }
@@ -300,6 +309,37 @@ impl EventView {
         (errors, warnings + grouping)
     }
 
+    /// What the archive holds for the event, as last read.
+    pub fn archive(&self) -> &ArchiveState {
+        &self.archive
+    }
+
+    /// The errors and the warnings, one line each, for the export dialog: the event's own,
+    /// then each photo's (with its number, or its file if it has none), then the warnings
+    /// found when the photos were grouped.
+    pub fn issue_lines(&self) -> (Vec<String>, Vec<String>) {
+        let (mut errors, mut warnings) = (Vec::new(), Vec::new());
+        let mut push = |error: bool, line: String| {
+            if error { errors.push(line) } else { warnings.push(line) }
+        };
+        for issue in self.checked.event_issues() {
+            push(issue.severity() == Severity::Error, issue.to_string());
+        }
+        for pos in 0..self.len() {
+            let label = match self.checked.dating.items.get(pos).and_then(|i| i.seq) {
+                Some(seq) => format!("No. {seq:04}"),
+                None => self.key(pos).unwrap_or_default().to_string(),
+            };
+            for issue in self.checked.issues_of(pos) {
+                push(issue.severity() == Severity::Error, format!("{label}: {issue}"));
+            }
+            for w in self.item(pos).into_iter().flat_map(|i| i.warnings.iter()) {
+                push(false, format!("{label}: {w}"));
+            }
+        }
+        (errors, warnings)
+    }
+
     /// True if the photo at `pos` has an anchor.
     pub fn has_anchor(&self, pos: usize) -> bool {
         self.arrangement.get(pos).is_some_and(|e| e.record.anchor.is_some())
@@ -384,9 +424,12 @@ impl EventView {
             .collect()
     }
 
-    /// The export plan for the event as it is now (SPECIFICATION §10.1 step 2). Connected to
-    /// the window in milestone 4d.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The export plan for the event as it is now, with the current settings.
+    pub fn current_plan(&self) -> ExportPlan {
+        self.export_plan(&self.rules.export)
+    }
+
+    /// The export plan for the event as it is now (SPECIFICATION §10.1 step 2).
     pub fn export_plan(&self, options: &ExportOptions) -> ExportPlan {
         let orientation = |file: &Option<rgscan_core::model::ScanFile>| {
             file.as_ref().and_then(|f| self.loaded.metadata_of(&f.name)).and_then(|m| m.orientation)
@@ -461,6 +504,8 @@ impl EventView {
             event: Some(self.info.clone()),
             dating: Some(self.arrangement.dating().clone()),
             export: self.export.clone(),
+            // Only needed once exported: for "changed since export" in the events list.
+            plan_fingerprint: self.export.as_ref().map(|_| self.current_plan().fingerprint),
         }
     }
 
