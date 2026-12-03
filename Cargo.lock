@@ -3810,7 +3810,7 @@ dependencies = [
 
 [[package]]
 name = "rgscan-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "image",
  "jiff",
@@ -3832,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "rgscan-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jiff",
  "serde",
@@ -3842,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "rgscan-files"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "directories",
  "dunce",
@@ -3856,7 +3856,7 @@ dependencies = [
 
 [[package]]
 name = "rgscan-metadata"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "image",
  "rgscan-core",
@@ -3868,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "rgscan-samples"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "image",
  "rgscan-metadata",

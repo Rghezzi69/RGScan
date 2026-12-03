@@ -10,9 +10,32 @@ use std::path::Path;
 use rgscan_core::validate::ArchiveState;
 
 /// Whether the archive event folder `folder` exists under `archive_root`, and the names in it.
-/// A missing folder is not an error: it is the normal case before export. Anything already
-/// at that path (a file too) counts as existing, since export could not create the folder.
-pub fn read_archive_folder(archive_root: &Path, folder: &str) -> io::Result<ArchiveState> {
+/// A missing event folder is not a problem: it is the normal case before export. Anything
+/// already at that path (a file too) counts as existing, since export could not create the
+/// folder there. If the archive root or the folder cannot be read (a drive missing, access
+/// denied, …), the state says why in `unreadable`, and the checks treat it as an error rather
+/// than as "no folder there" (the maintainer's decision, 2026-12-03).
+pub fn read_archive_folder(archive_root: &Path, folder: &str) -> ArchiveState {
+    match read(archive_root, folder) {
+        Ok(state) => state,
+        Err(reason) => ArchiveState { unreadable: Some(reason), ..ArchiveState::default() },
+    }
+}
+
+fn read(archive_root: &Path, folder: &str) -> Result<ArchiveState, String> {
+    match fs::metadata(archive_root) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(format!("the archive root {} is not a folder", archive_root.display()));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "the archive root {} was not found (if it is on an external drive, check that it is connected)",
+                archive_root.display()
+            ));
+        }
+        Err(e) => return Err(describe(&archive_root.display().to_string(), &e)),
+    }
     if folder.is_empty() {
         return Ok(ArchiveState::default());
     }
@@ -20,16 +43,25 @@ pub fn read_archive_folder(archive_root: &Path, folder: &str) -> io::Result<Arch
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ArchiveState::default()),
-        Err(e) => return Err(e),
+        Err(e) => return Err(describe(folder, &e)),
     };
     let mut files = Vec::new();
     if meta.is_dir() {
-        for entry in fs::read_dir(&path)? {
-            files.push(entry?.file_name().to_string_lossy().into_owned());
+        let entries = fs::read_dir(&path).map_err(|e| describe(folder, &e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| describe(folder, &e))?;
+            files.push(entry.file_name().to_string_lossy().into_owned());
         }
         files.sort();
     }
-    Ok(ArchiveState { folder_exists: true, files })
+    Ok(ArchiveState { folder_exists: true, files, unreadable: None })
+}
+
+fn describe(what: &str, e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => format!("access to {what} is denied"),
+        _ => format!("{what}: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -40,39 +72,46 @@ mod tests {
     fn reads_the_folder_without_creating_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let none = read_archive_folder(root, "2009-06 Queensland Holiday").unwrap();
+        let none = read_archive_folder(root, "2009-06 Queensland Holiday");
         assert_eq!(none, ArchiveState::default());
         assert!(!root.join("2009-06 Queensland Holiday").exists(), "only read");
-        assert_eq!(read_archive_folder(root, "").unwrap(), ArchiveState::default());
+        assert_eq!(read_archive_folder(root, ""), ArchiveState::default());
 
         let folder = root.join("2009-06 Queensland Holiday");
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("b.jpg"), b"x").unwrap();
         fs::write(folder.join("a.jpg"), b"x").unwrap();
-        let found = read_archive_folder(root, "2009-06 Queensland Holiday").unwrap();
+        let found = read_archive_folder(root, "2009-06 Queensland Holiday");
         assert_eq!(
             found,
-            ArchiveState { folder_exists: true, files: vec!["a.jpg".into(), "b.jpg".into()] }
+            ArchiveState {
+                folder_exists: true,
+                files: vec!["a.jpg".into(), "b.jpg".into()],
+                unreadable: None
+            }
         );
 
         // A file where the folder would go is in the way too.
         fs::write(root.join("2010 Trip"), b"x").unwrap();
-        let file = read_archive_folder(root, "2010 Trip").unwrap();
-        assert_eq!(file, ArchiveState { folder_exists: true, files: Vec::new() });
+        let file = read_archive_folder(root, "2010 Trip");
+        assert_eq!(file, ArchiveState { folder_exists: true, ..ArchiveState::default() });
     }
 
+    /// The maintainer's decision (2026-12-03): an archive root that is missing or cannot be
+    /// read is reported, never taken as "no folder there".
     #[test]
-    fn an_unreadable_archive_root_is_an_error() {
+    fn an_unreadable_archive_root_is_reported_not_taken_as_empty() {
         let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("unplugged drive");
+        let missing = read_archive_folder(&gone, "2009 Trip");
+        let reason = missing.unreadable.expect("a missing root is a problem");
+        assert!(reason.contains("was not found"), "{reason}");
+        assert!(!missing.folder_exists);
+        assert!(!gone.exists(), "only read");
+
         let file = dir.path().join("not a folder");
         fs::write(&file, b"x").unwrap();
-        // The "root" is a file, so the folder under it cannot be looked up.
-        let result = read_archive_folder(&file, "2009 Trip");
-        if cfg!(windows) {
-            // Windows reports a missing path here; either way nothing is claimed to exist.
-            assert!(result.map(|s| !s.folder_exists).unwrap_or(true));
-        } else {
-            assert!(result.is_err());
-        }
+        let reason = read_archive_folder(&file, "2009 Trip").unreadable.expect("a file root");
+        assert!(reason.contains("is not a folder"), "{reason}");
     }
 }

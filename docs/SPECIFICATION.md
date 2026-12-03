@@ -217,6 +217,7 @@ Before export can be approved, the validator checks for:
 - duplicate destination names within the event
 - destination files or folders that already exist
 - the same source file in more than one event (Phase 5)
+- an archive root or archive event folder that cannot be read (a drive missing, access denied, …): "Archive folder can't be read: <reason>" (the maintainer's decision, 2026-12-03)
 
 Any conflict is shown in the preview and blocks export.
 

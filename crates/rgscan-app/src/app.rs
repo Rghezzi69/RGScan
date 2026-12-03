@@ -863,19 +863,17 @@ impl App {
         &mut self,
         generation: u64,
         read_for: (String, String),
-        result: std::io::Result<ArchiveState>,
+        state: ArchiveState,
     ) {
         let Some(view) = self.view.as_mut() else { return };
         if view.generation != generation {
             return;
         }
-        match result {
-            Ok(state) => {
-                if view.archive_read(read_for, state) {
-                    self.refresh_grid();
-                }
-            }
-            Err(e) => tracing::warn!("could not read the archive folder {}: {e}", read_for.1),
+        if let Some(reason) = &state.unreadable {
+            tracing::warn!("could not read the archive folder {}: {reason}", read_for.1);
+        }
+        if view.archive_read(read_for, state) {
+            self.refresh_grid();
         }
     }
 

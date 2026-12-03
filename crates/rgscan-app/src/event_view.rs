@@ -941,6 +941,23 @@ mod tests {
             assert_eq!((rows[0].status, rows[0].seq), (Status::Ready, Some(1)), "{precision:?}");
             assert_eq!(view.issue_counts(), (0, 0), "{precision:?}: {:?}", view.checked.issues);
         }
+        // An archive that cannot be read is an error for the event (the maintainer's decision,
+        // 2026-12-03), counted in the status bar; reading it again once it is back clears it.
+        view.rules.archive_root = "X:/Archive".into();
+        view.recalculate();
+        let wanted = view.archive_wanted().unwrap();
+        let unreadable = ArchiveState {
+            unreadable: Some("the archive root X:/Archive was not found".into()),
+            ..ArchiveState::default()
+        };
+        assert!(view.archive_read(wanted.clone(), unreadable));
+        assert_eq!(view.issue_counts(), (1, 0));
+        assert_eq!(
+            view.checked.event_issues().next().unwrap().to_string(),
+            "Archive folder can't be read: the archive root X:/Archive was not found."
+        );
+        assert!(view.archive_read(wanted, ArchiveState::default()));
+        assert_eq!(view.issue_counts(), (0, 0));
         // An excluded photo has no number, date or names, and the next one closes up.
         view.arrangement.toggle_excluded(&std::collections::BTreeSet::from([0]));
         view.recalculate();

@@ -3,7 +3,7 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
-## [0.4.0] - Unreleased (Phase 3, in progress)
+## [0.4.0] - 2026-12-03 (Phase 3)
 
 Dating, naming and preview.
 
@@ -67,6 +67,10 @@ Dating, naming and preview.
   - The archive is checked for a folder or files with the event's names, read in the
     background when the event opens, when its folder name changes, and on Refresh / F5.
     Only read: nothing is created.
+  - If the archive root or the event's archive folder cannot be read (a drive missing,
+    access denied, …), the event gets the error "Archive folder can't be read: …", which will
+    block export, instead of the folder being taken as not there (the maintainer's decision,
+    2026-12-03).
   - Suggestions can be chosen with the keyboard: ↓ and ↑ move through them, Enter uses the
     chosen one, Esc closes them (the maintainer's request, 2026-12-03).
   - "Remove anchor" in the selected photo panel, and "Delete anchor" in the right-click menu

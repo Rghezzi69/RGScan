@@ -28,6 +28,10 @@ pub struct ArchiveState {
     pub folder_exists: bool,
     /// The names of the files in it, if it exists.
     pub files: Vec<String>,
+    /// Why the archive root or the event's folder in it could not be read (a drive missing,
+    /// access denied, …). Nothing is then known about it, so export is blocked (the
+    /// maintainer's decision, 2026-12-03).
+    pub unreadable: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,6 +53,9 @@ pub enum Issue {
     NothingIncluded,
     FolderExists {
         folder: String,
+    },
+    ArchiveUnreadable {
+        reason: String,
     },
     EventNameShortened {
         event: String,
@@ -122,6 +129,9 @@ impl fmt::Display for Issue {
                 "Exact precision needs a start time. The default time is used until one is entered.",
             ),
             Issue::NothingIncluded => f.write_str("No photos are included."),
+            Issue::ArchiveUnreadable { reason } => {
+                write!(f, "Archive folder can't be read: {reason}.")
+            }
             Issue::FolderExists { folder } => {
                 write!(f, "The archive already has a folder called \"{folder}\".")
             }
@@ -200,7 +210,9 @@ pub fn validate(c: &Checked) -> Vec<Issue> {
     if c.dating.items.iter().all(|i| i.seq.is_none()) {
         issues.push(Issue::NothingIncluded);
     }
-    if c.archive.folder_exists {
+    if let Some(reason) = &c.archive.unreadable {
+        issues.push(Issue::ArchiveUnreadable { reason: reason.clone() });
+    } else if c.archive.folder_exists {
         issues.push(Issue::FolderExists { folder: c.names.folder.clone() });
     }
     if c.names.shortened {
@@ -415,6 +427,7 @@ mod tests {
         c.archive = ArchiveState {
             folder_exists: true,
             files: vec!["2009-06-14 queensland holiday 0002.JPG".into(), "other.jpg".into()],
+            ..ArchiveState::default()
         };
         let issues = c.run();
         assert_eq!(
@@ -428,6 +441,29 @@ mod tests {
             ]
         );
         assert!(issues.iter().all(|i| i.severity() == Severity::Error));
+    }
+
+    /// The maintainer's decision (2026-12-03): an archive that cannot be read is an error, not
+    /// "no folder there".
+    #[test]
+    fn an_unreadable_archive_blocks_export() {
+        let mut c = Case::new();
+        c.archive = ArchiveState {
+            unreadable: Some("the archive root was not found".into()),
+            ..ArchiveState::default()
+        };
+        let issues = c.run();
+        assert_eq!(
+            issues,
+            [Issue::ArchiveUnreadable { reason: "the archive root was not found".into() }]
+        );
+        assert_eq!(
+            issues[0].to_string(),
+            "Archive folder can't be read: the archive root was not found."
+        );
+        assert_eq!(issues[0].severity(), Severity::Error);
+        assert_eq!(issues[0].item(), None, "about the event, not one photo");
+        assert!(blocks_export(&issues));
     }
 
     #[test]
