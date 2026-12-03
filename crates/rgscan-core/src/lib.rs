@@ -15,6 +15,7 @@ pub mod launch;
 pub mod model;
 pub mod naming;
 pub mod paths;
+pub mod plan;
 pub mod preview;
 pub mod project;
 pub mod scan_metadata;

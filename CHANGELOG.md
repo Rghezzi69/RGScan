@@ -3,6 +3,37 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
+## [0.5.0] - Unreleased (Phase 4, in progress)
+
+Export.
+
+### Added
+
+- Milestone 4a, the export plan (no files are written yet): `rgscan-core` works out every
+  file an export will write, in sequence order (front, enhanced copy, back), with its final
+  and temporary names, the exact tags (SPECIFICATION §9), the date tags that must stay as
+  they are (Keep existing, Unknown), its file dates, and a fingerprint of the whole plan
+  for "changed since export".
+  - The orientation written combines the file's own orientation with RGScan's rotation.
+  - The date-accuracy note reads "Date accuracy: date and time", "day only", "month only",
+    "year only" or "unknown".
+  - Kept dates as file dates: a date with no time gets the default time, and a partial date
+    the 1st of its year or month (the maintainer's decision, 2026-12-03).
+  - With the IPTC-IIM option, values longer than IPTC-IIM allows are shortened there on a
+    whole character, with a warning in the preview.
+  - `DigitalSourceType` confirmed against the IPTC vocabulary: `print`, "Digitised from a
+    non-transparent medium".
+- An included photo whose files are missing is now an error (it cannot be exported until it
+  is excluded or its files are back).
+
+### Docs
+
+- SPECIFICATION §10: the export writes into `<event folder>.rgscan-incomplete` and renames
+  it when every file is verified; the per-file order; the source checked before the rename;
+  retries on sharing violations; the rename method logged; Resume inside the incomplete
+  folder (the maintainer's decisions, 2026-12-03). §8.3 (missing files), §9 (the accuracy
+  note, IPTC-IIM limits, empty fields, file dates of kept photos); ROADMAP Phase 4.
+
 ## [0.4.0] - 2026-12-03 (Phase 3)
 
 Dating, naming and preview.

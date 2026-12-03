@@ -13,8 +13,10 @@ use jiff::civil::Time;
 
 use crate::dates::PartialDate;
 use crate::dating::{Anchor, Dating, DatingFields, DatingItem, ExistingDateDecision, calculate};
+use crate::event_info::EventInfo;
 use crate::naming::name_event;
 use crate::naming::{EventNames, FrontVersions, Naming, NamingItem, Template, TemplateError};
+use crate::plan::iptc_shortened;
 use crate::validate::{ArchiveState, Checked, Issue, Severity, effective_decision, validate};
 
 /// One photo, in order.
@@ -42,6 +44,9 @@ pub struct EventInput<'a> {
     /// The archive root, as a path string, for the path length warning.
     pub archive_root: &'a str,
     pub archive: &'a ArchiveState,
+    /// The event's fields when the IPTC-IIM option is on, to warn about values longer than
+    /// IPTC-IIM allows.
+    pub iptc_iim: Option<&'a EventInfo>,
 }
 
 /// The result, one entry per photo in each list.
@@ -120,7 +125,7 @@ pub fn preview(event: &EventInput, photos: &[PhotoInput]) -> EventPreview {
         }
     };
     let existing: Vec<Option<PartialDate>> = photos.iter().map(|p| p.existing).collect();
-    let issues = validate(&Checked {
+    let mut issues = validate(&Checked {
         precision: event.dating.precision,
         template: event.template.map(|_| ()),
         dating: &dating,
@@ -129,6 +134,16 @@ pub fn preview(event: &EventInput, photos: &[PhotoInput]) -> EventPreview {
         existing_dates: &existing,
         decisions: &decisions,
     });
+    for (item, (p, dated)) in photos.iter().zip(&dating.items).enumerate() {
+        if dated.seq.is_some() && p.files == NamingItem::default() {
+            issues.push(Issue::FilesMissing { item });
+        }
+    }
+    if let Some(info) = event.iptc_iim {
+        for field in iptc_shortened(info, event.dating.precision) {
+            issues.push(Issue::IptcShortened { field });
+        }
+    }
     EventPreview { decisions, dating, names, issues }
 }
 
@@ -161,6 +176,7 @@ mod tests {
                 front_versions: FrontVersions::Both,
                 archive_root: "D:\\Photo Archive\\02 Archive",
                 archive: &ArchiveState::default(),
+                iptc_iim: None,
             },
             photos,
         )
@@ -254,6 +270,7 @@ mod tests {
                 front_versions: FrontVersions::Both,
                 archive_root: "",
                 archive: &ArchiveState::default(),
+                iptc_iim: None,
             },
             &photos(2),
         );

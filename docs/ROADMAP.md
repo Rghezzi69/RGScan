@@ -58,8 +58,9 @@ There are no features planned after 1.0. Anything new needs a spec change first.
 - CSV and JSONL logs. Summary dialog. Open folder.
 - Times in the processing logs (CSV/JSONL) are local time with the UTC offset. The app's debug log stays in UTC.
 - Resume after interruption. "Changed since export" status. The re-export rule.
-- Confirm the `DigitalSourceType` code against the IPTC vocabulary.
+- Confirm the `DigitalSourceType` code against the IPTC vocabulary (done 2026-12-03: `print`, "Digitised from a non-transparent medium").
 - Check in digiKam (Windows) that dates, titles, descriptions, keywords and place are read correctly. Also check Windows Explorer's Details pane.
+- The export writes into `<event folder>.rgscan-incomplete` and renames it to its final name only when every file is verified; the rename and the temporary-file delete retry briefly on sharing violations; each export logs its rename method; decisions 1–6 of the Phase 4 plan (the maintainer's decisions, 2026-12-03).
 
 **Done when:** a real event exports correctly, verification passes, digiKam shows the metadata, and the failure and resume integration tests pass.
 

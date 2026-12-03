@@ -472,7 +472,7 @@ impl App {
         let Some(w) = self.window.upgrade() else { return false };
         let f = w.global::<SettingsForm>();
         let s = &mut self.settings;
-        let before = (s.default_time, s.template.clone(), s.front_versions);
+        let before = (s.default_time, s.template.clone(), s.front_versions, s.write_iptc_iim);
         if let Ok(Some(t)) = time_from(&f.get_default_time()) {
             s.default_time = t;
         }
@@ -488,7 +488,8 @@ impl App {
         s.copyright = f.get_copyright().trim().to_string();
         s.set_file_dates = f.get_file_dates();
         s.write_iptc_iim = f.get_iptc_iim();
-        let changed = before != (s.default_time, s.template.clone(), s.front_versions);
+        let changed =
+            before != (s.default_time, s.template.clone(), s.front_versions, s.write_iptc_iim);
         if changed && let Some(view) = self.view.as_mut() {
             view.set_rules(Rules::from_settings(&self.settings));
             self.refresh_grid();

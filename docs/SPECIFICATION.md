@@ -218,6 +218,7 @@ Before export can be approved, the validator checks for:
 - destination files or folders that already exist
 - the same source file in more than one event (Phase 5)
 - an archive root or archive event folder that cannot be read (a drive missing, access denied, …): "Archive folder can't be read: <reason>" (the maintainer's decision, 2026-12-03)
+- an included photo whose files are missing from the scan folder (it keeps its place, but cannot be exported until it is excluded or its files are back)
 
 Any conflict is shown in the preview and blocks export.
 
@@ -234,19 +235,21 @@ ExifTool writes and reads all metadata. Every exported file gets:
 | Event | `XMP-iptcExt:Event` | Event name |
 | Keywords | `XMP-dc:Subject` | Event keywords |
 | Place | `XMP-iptcCore:Location`, `XMP-photoshop:City`, `XMP-photoshop:State`, `XMP-photoshop:Country` | If entered |
-| Source type | `XMP-iptcExt:DigitalSourceType` | IPTC code for a scanned print: `http://cv.iptc.org/newscodes/digitalsourcetype/print` (to be confirmed against the IPTC vocabulary in Phase 4) |
+| Source type | `XMP-iptcExt:DigitalSourceType` | IPTC code for a scanned print: `http://cv.iptc.org/newscodes/digitalsourcetype/print`, "Digitised from a non-transparent medium" (checked against the IPTC vocabulary, 2026-12-03) |
 | Traceability | `XMP-xmpMM:PreservedFileName` | Source filename, e.g. `FastFoto_0001.jpg` |
 | Orientation | `EXIF:Orientation` | Only if the user rotated the item |
 | Creator / copyright | `XMP-dc:Creator`, `XMP-dc:Rights`, `EXIF:Artist`, `EXIF:Copyright` | Optional global settings, empty by default |
-| Date accuracy note | appended to Description: "Date accuracy: month only" | Only if the user ticks the event's "Add date accuracy note" box (off by default) |
+| Date accuracy note | appended to Description after a blank line: "Date accuracy: date and time", "day only", "month only", "year only" or "unknown", by precision | Only if the user ticks the event's "Add date accuracy note" box (off by default) |
 
 Optional settings (off by default):
 - Set file system dates (`FileModifyDate`, and `FileCreateDate` where the OS supports it) to the capture date. A photo whose existing date is kept (§7.3) gets its kept date as its file dates, matching the date in its metadata (the maintainer's decision, 2026-12-03).
-- Also write legacy IPTC-IIM fields (Keywords, ObjectName, Caption-Abstract), as UTF-8.
+- Also write legacy IPTC-IIM fields (Keywords, ObjectName, Caption-Abstract), as UTF-8. IPTC-IIM allows 64 bytes for a keyword and for ObjectName and 2000 for Caption-Abstract: longer values are shortened there on a whole character, with a warning in the preview; XMP keeps them whole.
 
 All other existing metadata in the scan is preserved.
 
-For a photo whose existing date is kept (§7.3), the capture date tags and the honest partial date are not written at all, so its own dates stay as they are; every other row of the table is written as usual (the maintainer's decision, 2026-12-03).
+For a photo whose existing date is kept (§7.3), the capture date tags and the honest partial date are not written at all, so its own dates stay as they are; every other row of the table is written as usual (the maintainer's decision, 2026-12-03). With "set file dates" on, its file dates are its kept date; a kept date with no time gets the default time, and a partial one (`2009`, `2009-06`) the 1st of its year or month at the default time (the maintainer's decisions, 2026-12-03).
+
+Text fields that are empty (description, keywords, place, creator, copyright) are not written, so whatever the scan already holds there is kept. The orientation written combines the file's own orientation with RGScan's rotation, so the archive copy shows as the preview did.
 
 Keywords are typed separated by `;` or `,`; spaces around them are trimmed and repeats dropped. Place has four fields: Location, City, State and Country. While typing a keyword or place name, RGScan suggests matching ones already used in other events, so the spelling stays the same across events (the maintainer's decisions, 2026-12-02).
 
@@ -256,27 +259,32 @@ These fields are chosen so that digiKam, Windows Explorer, Lightroom and phone g
 
 ### 10.1 Per event
 
-1. Validate. The preview must show no errors, and all warnings must be acknowledged.
-2. Check free space on the archive drive: at least 110% of the total source size.
-3. Create the archive event folder. If it already exists, stop.
-4. Export each photo item in sequence order (§10.2).
-5. Write the logs and mark the event as exported in its project file.
-6. Show a summary: files written, warnings, time taken, and a button to open the folder.
+1. Validate. The preview must show no errors, and all warnings must be acknowledged (one tick for all of them). Editing is locked while the export runs.
+2. Freeze the export plan: every file's source, final and temporary names, tags, file dates and orientation, worked out in `rgscan-core`, with a fingerprint of the whole plan.
+3. Check free space on the archive drive: at least 110% of the total size of the files to be written.
+4. Create the folder `<event folder>.rgscan-incomplete` in the archive root. If anything is already at that path or at the final folder name, stop.
+5. Export each photo item in sequence order (§10.2), front, then enhanced copy, then back.
+6. When every file is written and verified, rename `<event folder>.rgscan-incomplete` to the event folder name with the no-replace rename (§10.2 step 6). If the final name exists by then, stop and leave the incomplete folder as it is. The archive never holds a partial event under its final name (the maintainer's decision, 2026-12-03).
+7. Write the logs and mark the event as exported in its project file.
+8. Show a summary: files written, warnings, time taken, and a button to open the folder.
 
 ### 10.2 Per file
 
-1. Record the source size, modified time and SHA-256.
-2. Run ExifTool with `-o <dest>.rgscan-tmp.<ext>` and the tag arguments. This writes a new file with the new metadata and leaves the source untouched. ExifTool refuses to write over an existing output file.
-3. Read back the temporary file. Every written tag must match. Its `ImageDataHash` must equal the source's (image data unchanged).
-4. Rename the temporary file to its final name without replacing anything. Use the platform's no-replace rename: Windows `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`; Linux `renameat2(RENAME_NOREPLACE)`; macOS `renamex_np(RENAME_EXCL)`. If none is available, check-then-rename. Never use plain `std::fs::rename`, which replaces existing files on Windows.
-5. Confirm the source's size and modified time are unchanged.
-6. Append a log entry.
+1. Record the source's size, modified time and SHA-256, and its `ImageDataHash` (read by ExifTool, read-only).
+2. If a temporary file of this name is left from an interrupted export, delete it. This is the only delete RGScan makes in the archive: only a `*.rgscan-tmp.<ext>` file inside the export's own `.rgscan-incomplete` folder, never under the scans root.
+3. Run ExifTool with `-o <dest>.rgscan-tmp.<ext>` and the tag arguments. This writes a new file with the new metadata and leaves the source untouched. ExifTool refuses to write over an existing output file. The command is built in one place, which refuses an output under the scans root or equal to the source, and the options that change files in place.
+4. Read back the temporary file. Every written tag must match; date tags that are not written (Keep, Unknown) must be as in the source. Its `ImageDataHash` must equal the source's (image data unchanged).
+5. Confirm the source's size and modified time are unchanged (before the rename, so a source that changed never gets a final name).
+6. Rename the temporary file to its final name without replacing anything. Use the platform's no-replace rename: Windows `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`; Linux `renameat2(RENAME_NOREPLACE)`; macOS `renamex_np(RENAME_EXCL)`. If the file system refuses it, use a hard link and then remove the temporary file; if that is refused too, check-then-rename. The method used is logged for each export (the maintainer's request, 2026-12-03). Never use plain `std::fs::rename`, which replaces existing files on Windows.
+7. Confirm the source's size and modified time are still unchanged, and append a log entry.
 
-If any step fails, delete that file's temporary file, record the failure, and stop the export. Files already completed stay in place and are listed.
+The rename and the guarded delete are retried up to 5 times over about 2 seconds when they fail with a sharing violation or access denied (antivirus, the search indexer and cloud sync briefly lock new files). Each retry is logged; any other error fails at once (the maintainer's decision, 2026-12-03).
+
+If any step fails, delete that file's temporary file, record the failure, and stop the export. Files already completed stay in the `.rgscan-incomplete` folder and are listed.
 
 ### 10.3 Interruption and re-export
 
-- The JSON log is appended one line per file as the export runs. After a crash or cancel, **Resume** checks each logged final file (exists, hash matches) and continues from the first unfinished item.
+- The JSON log is appended one line per file as the export runs, and synced to disk. After a crash or cancel, **Resume** works inside the `.rgscan-incomplete` folder: it checks each logged final file (exists, SHA-256 matches), deletes leftover temporary files, and continues from the first unfinished item. Resume is offered only while the plan is unchanged; otherwise the user is asked to move the incomplete folder aside first. Cancel finishes the current file, then stops.
 - After an event has been exported, any change to its project shows "changed since export". Re-exporting needs the old archive event folder to be removed or renamed by the user first. RGScan opens the folder for them but never deletes it.
 
 ### 10.4 Processing log

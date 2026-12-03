@@ -87,6 +87,15 @@ pub enum Issue {
         item: usize,
         name: String,
     },
+    /// Warning: with the IPTC-IIM option on, a value longer than IPTC-IIM allows is
+    /// shortened there (XMP keeps it whole).
+    IptcShortened {
+        field: String,
+    },
+    /// An included photo whose files are missing from the scan folder cannot be exported.
+    FilesMissing {
+        item: usize,
+    },
 }
 
 impl Issue {
@@ -94,7 +103,8 @@ impl Issue {
         match self {
             Issue::EventNameShortened { .. }
             | Issue::LongPath { .. }
-            | Issue::KeptDateMismatch { .. } => Severity::Warning,
+            | Issue::KeptDateMismatch { .. }
+            | Issue::IptcShortened { .. } => Severity::Warning,
             Issue::Dating { problem, .. } if !problem.is_error() => Severity::Warning,
             _ => Severity::Error,
         }
@@ -108,7 +118,8 @@ impl Issue {
             | Issue::KeptDateMismatch { item, .. }
             | Issue::DuplicateName { item, .. }
             | Issue::FileExists { item, .. }
-            | Issue::LongPath { item, .. } => Some(*item),
+            | Issue::LongPath { item, .. }
+            | Issue::FilesMissing { item } => Some(*item),
             _ => None,
         }
     }
@@ -172,6 +183,13 @@ impl fmt::Display for Issue {
             Issue::LongPath { name, .. } => write!(
                 f,
                 "The full path of \"{name}\" is over {PATH_WARNING_UNITS} characters, which some programs cannot open."
+            ),
+            Issue::IptcShortened { field } => write!(
+                f,
+                "The {field} is too long for the older IPTC-IIM fields, so it is shortened there (XMP keeps it whole)."
+            ),
+            Issue::FilesMissing { .. } => f.write_str(
+                "The files of this photo are missing from the scan folder, so it cannot be exported. Exclude it, or bring the files back.",
             ),
         }
     }

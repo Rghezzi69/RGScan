@@ -99,6 +99,8 @@ pub struct Rules {
     pub template: Result<Template, TemplateError>,
     pub front_versions: FrontVersions,
     pub archive_root: String,
+    /// The IPTC-IIM option: values too long for it are warned about.
+    pub iptc_iim: bool,
 }
 
 impl Rules {
@@ -112,6 +114,7 @@ impl Rules {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            iptc_iim: s.write_iptc_iim,
         }
     }
 }
@@ -250,6 +253,7 @@ impl EventView {
                     front_versions: self.rules.front_versions,
                     archive_root: &self.rules.archive_root,
                     archive,
+                    iptc_iim: self.rules.iptc_iim.then_some(&self.info),
                 },
                 &photos,
             )
