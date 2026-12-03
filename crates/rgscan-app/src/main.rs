@@ -18,6 +18,7 @@ mod event_panel;
 mod event_view;
 mod exiftool_service;
 mod exit_reason;
+mod export_run;
 mod logging;
 mod preview_table;
 mod renderer;

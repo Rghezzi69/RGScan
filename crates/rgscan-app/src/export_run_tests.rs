@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Tests of the export run, with the real bundled ExifTool (SPECIFICATION §16).
+
+use super::*;
+use crate::event_loader::load_event;
+use crate::event_view::{EventView, ProjectLink, Rules, current_items};
+use rgscan_core::dates::{noon, parse_date};
+use rgscan_core::dating::DatingFields;
+use rgscan_core::event_info::EventInfo;
+use rgscan_core::plan::ExportOptions;
+use rgscan_core::project::reconcile;
+use rgscan_files::scan::EventFolder;
+use rgscan_metadata::{bundled_dirs, locate, read_metadata};
+use std::fs;
+use std::time::SystemTime;
+
+pub(crate) fn start_tool() -> ExifTool {
+    ExifTool::start(&locate(None, &bundled_dirs()).unwrap()).unwrap()
+}
+
+pub(crate) struct Library {
+    pub _dir: tempfile::TempDir,
+    pub scans_root: PathBuf,
+    pub scan_folder: PathBuf,
+    pub archive: PathBuf,
+}
+
+/// A scan folder with a front and back, a front and enhanced copy, a TIFF and a PNG, with
+/// accents in the folder name.
+pub(crate) fn library() -> Library {
+    let dir = tempfile::tempdir().unwrap();
+    let scans_root = dir.path().join("01 Scans");
+    let scan_folder = scans_root.join("2003-01 Été à Nouméa");
+    let archive = dir.path().join("02 Archive");
+    fs::create_dir_all(&scan_folder).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+    let names = [
+        "FastFoto_0001.jpg",
+        "FastFoto_0001_b.jpg",
+        "FastFoto_0002.jpg",
+        "FastFoto_0002_a.jpg",
+        "FastFoto_0003.tif",
+        "FastFoto_0004.png",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let img = image::RgbImage::from_fn(24, 16, |x, y| {
+            image::Rgb([i as u8 * 40, x as u8 * 9, y as u8 * 13])
+        });
+        img.save(scan_folder.join(name)).unwrap();
+    }
+    Library { _dir: dir, scans_root, scan_folder, archive }
+}
+
+/// Every file's path, size, modified time and SHA-256 under `dir`.
+pub(crate) fn snapshot(dir: &Path) -> Vec<(String, u64, SystemTime, String)> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(snapshot(&p));
+            continue;
+        }
+        let m = fs::metadata(&p).unwrap();
+        out.push((
+            p.display().to_string(),
+            m.len(),
+            m.modified().unwrap(),
+            sha256_file(&p).unwrap(),
+        ));
+    }
+    out.sort();
+    out
+}
+
+/// The job for an event folder, as the window will make it.
+pub(crate) fn job_for_folder(
+    scans_root: &Path,
+    scan_folder: &Path,
+    archive: &Path,
+    tool: &mut ExifTool,
+    name: &str,
+    keywords: &[&str],
+) -> ExportJob {
+    let folder = EventFolder {
+        name: scan_folder.file_name().unwrap().to_string_lossy().into_owned(),
+        path: scan_folder.to_path_buf(),
+    };
+    let loaded =
+        load_event(&folder, true, |paths| read_metadata(tool, &paths).map_err(|e| e.to_string()))
+            .unwrap();
+    let (current, present) = current_items(&loaded);
+    let reconciled = reconcile(&[], &current, &present);
+    let info = EventInfo {
+        name: name.into(),
+        description: "Grandma's trip; \"the big one\"\nSecond line".into(),
+        keywords: keywords.iter().map(|k| k.to_string()).collect(),
+        ..EventInfo::default()
+    };
+    let dating = DatingFields {
+        precision: rgscan_core::dates::Precision::Month,
+        start: Some(parse_date("2003-01").unwrap()),
+        ..DatingFields::default()
+    };
+    let settings = rgscan_core::settings::Settings {
+        archive_root: Some(archive.to_path_buf()),
+        ..Default::default()
+    };
+    let rules = Rules::from_settings(&settings);
+    let link = ProjectLink { can_update: true, ..ProjectLink::default() };
+    let view = EventView::new(loaded, reconciled, link, info, dating, rules, 1);
+    assert_eq!(view.issue_counts().0, 0, "{:?}", view.checked.issues);
+    let options = ExportOptions {
+        default_time: noon(),
+        creator: "A. Person".into(),
+        copyright: String::new(),
+        set_file_dates: true,
+        write_iptc_iim: true,
+    };
+    ExportJob {
+        plan: view.export_plan(&options),
+        scan_folder: scan_folder.to_path_buf(),
+        archive_root: archive.to_path_buf(),
+        logs_dir: archive.join("_RGScan").join("logs"),
+        guard: ScansGuard::new(Some(scans_root.to_path_buf())),
+        interval: "60 s".into(),
+        rgscan_version: "0.5.0-test".into(),
+        exiftool_version: tool.version().to_string(),
+        resume: None,
+        fault: None,
+    }
+}
+
+fn job_for(lib: &Library, tool: &mut ExifTool, keywords: &[&str]) -> ExportJob {
+    job_for_folder(&lib.scans_root, &lib.scan_folder, &lib.archive, tool, "Été à Nouméa", keywords)
+}
+
+type Ran = (Outcome, Vec<ExportRecord>, Vec<Progress>);
+
+fn run_job(job: &ExportJob, tool: &mut ExifTool) -> Ran {
+    let mut records = Vec::new();
+    let mut progress = Vec::new();
+    let outcome = run(
+        job,
+        tool,
+        &AtomicBool::new(false),
+        |p: &Progress| progress.push(p.clone()),
+        |r: &ExportRecord| records.push(r.clone()),
+    );
+    (outcome, records, progress)
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+const INCOMPLETE: &str = "2003-01 Été à Nouméa.rgscan-incomplete";
+const DONE: &str = "2003-01 Été à Nouméa";
+
+/// SPECIFICATION §16: a whole export with the real ExifTool, the scans byte for byte
+/// unchanged, and the archive folder under its final name only at the end.
+#[test]
+fn an_event_is_exported_and_the_scans_are_untouched() {
+    let lib = library();
+    let mut tool = start_tool();
+    let job = job_for(&lib, &mut tool, &["beach", "Noël"]);
+    assert_eq!(job.plan.files.len(), 6);
+    let before = snapshot(&lib.scans_root);
+    let (outcome, records, progress) = run_job(&job, &mut tool);
+    let Outcome::Finished { folder, files, log, methods, timings, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(files, 6);
+    assert_eq!(folder, lib.archive.join(DONE));
+    assert_eq!(
+        names_in(&folder),
+        [
+            "2003-01 Été à Nouméa 0001.jpg",
+            "2003-01 Été à Nouméa 0001_back.jpg",
+            "2003-01 Été à Nouméa 0002.jpg",
+            "2003-01 Été à Nouméa 0002_enhanced.jpg",
+            "2003-01 Été à Nouméa 0003.tif",
+            "2003-01 Été à Nouméa 0004.png",
+        ]
+    );
+    assert!(!lib.archive.join(INCOMPLETE).exists());
+    assert_eq!(snapshot(&lib.scans_root), before, "the scans are byte for byte as they were");
+    assert!(methods.iter().any(|m| m.starts_with("folder: ")), "{methods:?}");
+    assert!(timings.total >= timings.hashing + timings.exiftool);
+
+    // The project record: started, then complete.
+    assert_eq!(records.len(), 2);
+    assert!(!records[0].complete && records[1].complete);
+    assert_eq!(records[1].files, 6);
+    assert_eq!(records[1].plan_fingerprint, job.plan.fingerprint);
+
+    // Progress before each file.
+    assert_eq!(progress.len(), 6);
+    assert_eq!(progress[0].text(), "File 1 of 6");
+    assert!(progress[5].text().starts_with("File 6 of 6 · "), "{}", progress[5].text());
+    assert_eq!(progress[1].name, "2003-01 Été à Nouméa 0001_back.jpg");
+
+    // The log: start, six files, the rename methods and timings, finish.
+    let lines = read_log(&log).unwrap();
+    assert!(matches!(lines.first(), Some(LogRecord::Start { files: 6, .. })));
+    assert_eq!(lines.iter().filter(|l| matches!(l, LogRecord::File(_))).count(), 6);
+    let has_methods = lines.iter().any(|l| {
+        matches!(l, LogRecord::Note { text, .. } if text.starts_with("rename methods: files: native"))
+    });
+    assert!(has_methods, "{lines:?}");
+    let finished = matches!(lines.last(),
+        Some(LogRecord::Finish { result, files_written: 6, .. }) if result == "complete");
+    assert!(finished, "{lines:?}");
+    let LogRecord::File(first) = &lines[1] else { panic!() };
+    assert_eq!(first.source_filename, "FastFoto_0001.jpg");
+    let scan = sha256_file(&lib.scan_folder.join("FastFoto_0001.jpg")).unwrap();
+    assert_eq!(first.source_sha256, scan);
+    let copy = sha256_file(&folder.join("2003-01 Été à Nouméa 0001.jpg")).unwrap();
+    assert_eq!(first.final_sha256, copy);
+    assert_eq!(first.assigned_date_time, "2003:01:01 12:00:00");
+    assert!(first.time.len() == 25 && first.time.contains('T'), "{}", first.time);
+
+    // Exporting again stops before writing anything: the folder exists.
+    let (again, _, _) = run_job(&job, &mut tool);
+    let refused = matches!(again, Outcome::Failed { ref reason, .. } if reason.contains("already has a folder"));
+    assert!(refused, "{again:?}");
+    tool.close();
+}
+
+/// A failure at any step stops the export with the finished files kept, nothing under the
+/// final name, no temporary file left and the scans untouched; Resume then finishes it.
+#[test]
+fn a_failure_at_every_step_stops_cleanly_and_resume_finishes() {
+    let steps = [
+        Step::HashSource,
+        Step::ClearTemp,
+        Step::ReadSource,
+        Step::Write,
+        Step::ReadCopy,
+        Step::Verify,
+        Step::SourceUnchanged,
+        Step::HashCopy,
+        Step::Rename,
+        Step::SourceStillUnchanged,
+        Step::Log,
+    ];
+    let mut tool = start_tool();
+    for step in steps {
+        let lib = library();
+        let mut job = job_for(&lib, &mut tool, &[]);
+        let before = snapshot(&lib.scans_root);
+        job.fault = Some(Fault { file: 2, step, crash: false });
+        let (outcome, records, _) = run_job(&job, &mut tool);
+        let Outcome::Failed { files_done, log: Some(log), .. } = outcome else {
+            panic!("{step:?}: {outcome:?}")
+        };
+        let incomplete = lib.archive.join(INCOMPLETE);
+        assert!(!lib.archive.join(DONE).exists(), "{step:?}");
+        let left = names_in(&incomplete);
+        assert!(left.iter().all(|n| !n.contains(".rgscan-tmp.")), "{step:?}: {left:?}");
+        // A failure after the rename leaves that file placed (it is checked on Resume).
+        let placed = if matches!(step, Step::SourceStillUnchanged | Step::Log) { 3 } else { 2 };
+        assert_eq!(left.len(), placed, "{step:?}: {left:?}");
+        assert_eq!(files_done, 2, "{step:?}");
+        assert!(!records.last().unwrap().complete);
+        assert_eq!(snapshot(&lib.scans_root), before, "{step:?}");
+        let lines = read_log(&log).unwrap();
+        let failed = matches!(lines.last(),
+            Some(LogRecord::Finish { result, .. }) if result.starts_with("failed"));
+        assert!(failed, "{step:?}");
+
+        // Resume.
+        job.fault = None;
+        job.resume = Some(log.clone());
+        let (outcome, records, progress) = run_job(&job, &mut tool);
+        let Outcome::Finished { files, folder, .. } = outcome else {
+            panic!("{step:?}: resume: {outcome:?}")
+        };
+        assert_eq!(files, 6, "{step:?}");
+        assert_eq!(names_in(&folder).len(), 6, "{step:?}");
+        assert!(!incomplete.exists());
+        assert!(records.last().unwrap().complete);
+        assert_eq!(progress.first().unwrap().file, 3, "{step:?}: resumes at the third file");
+        assert_eq!(snapshot(&lib.scans_root), before, "{step:?}");
+    }
+    tool.close();
+}
+
+/// A crash (no cleanup, no closing log line) at the worst moments: with a temporary file
+/// left, and after a rename that was never logged. Resume checks and finishes.
+#[test]
+fn resume_after_a_crash() {
+    let mut tool = start_tool();
+    for step in [Step::ReadCopy, Step::SourceStillUnchanged, Step::Log] {
+        let lib = library();
+        let mut job = job_for(&lib, &mut tool, &[]);
+        let before = snapshot(&lib.scans_root);
+        job.fault = Some(Fault { file: 1, step, crash: true });
+        let (outcome, records, _) = run_job(&job, &mut tool);
+        assert_eq!(outcome, Outcome::Crashed);
+        let log = lib.archive.join("_RGScan").join("logs").join(&records[0].log);
+        job.fault = None;
+        job.resume = Some(log.clone());
+        let (outcome, _, _) = run_job(&job, &mut tool);
+        let Outcome::Finished { files, folder, .. } = outcome else {
+            panic!("{step:?}: {outcome:?}")
+        };
+        assert_eq!(files, 6);
+        assert!(names_in(&folder).iter().all(|n| !n.contains(".rgscan-tmp.")));
+        let lines = read_log(&log).unwrap();
+        let written = lines
+            .iter()
+            .filter(|l| matches!(l, LogRecord::File(f) if f.result.starts_with("written")))
+            .count();
+        assert_eq!(written, 6, "{step:?}: every file logged once");
+        assert_eq!(snapshot(&lib.scans_root), before);
+    }
+    tool.close();
+}
+
+#[test]
+fn resume_is_refused_when_the_event_changed_or_a_file_did() {
+    let lib = library();
+    let mut tool = start_tool();
+    let mut job = job_for(&lib, &mut tool, &[]);
+    job.fault = Some(Fault { file: 3, step: Step::Write, crash: false });
+    let (Outcome::Failed { log: Some(log), .. }, _, _) = run_job(&job, &mut tool) else { panic!() };
+    // The event changed: another plan.
+    let mut changed = job_for(&lib, &mut tool, &["new keyword"]);
+    changed.resume = Some(log.clone());
+    let (outcome, _, _) = run_job(&changed, &mut tool);
+    let refused = matches!(outcome,
+        Outcome::Failed { ref reason, .. } if reason.contains("has changed since this export started"));
+    assert!(refused, "{outcome:?}");
+    // A finished file was changed in the incomplete folder.
+    let incomplete = lib.archive.join(INCOMPLETE);
+    fs::write(incomplete.join("2003-01 Été à Nouméa 0001.jpg"), b"tampered").unwrap();
+    job.fault = None;
+    job.resume = Some(log);
+    let (outcome, _, _) = run_job(&job, &mut tool);
+    let refused = matches!(outcome, Outcome::Failed { ref reason, .. } if reason.contains("missing or changed"));
+    assert!(refused, "{outcome:?}");
+    assert!(!lib.archive.join(DONE).exists());
+    tool.close();
+}
+
+#[test]
+fn cancel_stops_after_the_current_file_and_resume_finishes() {
+    let lib = library();
+    let mut tool = start_tool();
+    let mut job = job_for(&lib, &mut tool, &[]);
+    let cancel = AtomicBool::new(false);
+    let mut records = Vec::new();
+    let outcome = run(
+        &job,
+        &mut tool,
+        &cancel,
+        |p: &Progress| {
+            if p.file == 3 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+        |r: &ExportRecord| records.push(r.clone()),
+    );
+    let Outcome::Cancelled { files_done, log } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(files_done, 3, "the third file was finished");
+    assert!(!records.last().unwrap().complete);
+    job.resume = Some(log);
+    let (outcome, _, _) = run_job(&job, &mut tool);
+    assert!(matches!(outcome, Outcome::Finished { files: 6, .. }), "{outcome:?}");
+    tool.close();
+}
+
+#[test]
+fn progress_reads_well() {
+    let p = |remaining: Option<u64>| Progress {
+        file: 123,
+        total: 512,
+        name: "x.jpg".into(),
+        remaining: remaining.map(Duration::from_secs),
+    };
+    assert_eq!(p(None).text(), "File 123 of 512");
+    assert_eq!(p(Some(230)).text(), "File 123 of 512 · about 4 min left");
+    assert_eq!(p(Some(59)).text(), "File 123 of 512 · less than a minute left");
+    assert_eq!(p(Some(61)).text(), "File 123 of 512 · about 2 min left");
+    assert_eq!(p(Some(4800)).text(), "File 123 of 512 · about 1 h 20 min left");
+}
+
+/// The timing for the maintainer (ROADMAP Phase 4c): the 1,000-photo sample event (1,100
+/// files, 1800 × 1200 JPEGs). Run by hand:
+/// `cargo test --release -p rgscan-app time_a_large_export -- --ignored --nocapture`.
+#[test]
+#[ignore = "slow: run by hand for the timing"]
+fn time_a_large_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans_root = dir.path().join("01 Scans");
+    let archive = dir.path().join("02 Archive");
+    fs::create_dir_all(&archive).unwrap();
+    let count: u32 =
+        std::env::var("RGSCAN_TIMING_PHOTOS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+    let made = Instant::now();
+    rgscan_samples::make_large_event(&scans_root, count, rgscan_samples::Size::Full).unwrap();
+    let scan_folder = scans_root.join(rgscan_samples::LARGE_EVENT);
+    let bytes: u64 =
+        fs::read_dir(&scan_folder).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+    println!(
+        "made {count} photos ({} MB) in {:.0} s",
+        bytes / 1_000_000,
+        made.elapsed().as_secs_f64()
+    );
+    let mut tool = start_tool();
+    let job =
+        job_for_folder(&scans_root, &scan_folder, &archive, &mut tool, "Large Event", &["test"]);
+    let before = snapshot(&scans_root);
+    let mut last = String::new();
+    let outcome = run(
+        &job,
+        &mut tool,
+        &AtomicBool::new(false),
+        |p: &Progress| {
+            if p.file.is_multiple_of(100) {
+                println!("{} ({})", p.text(), p.name);
+            }
+            last = p.text();
+        },
+        |_: &ExportRecord| {},
+    );
+    let Outcome::Finished { files, timings, methods, .. } = outcome else { panic!("{outcome:?}") };
+    println!("last progress line: {last}");
+    println!(
+        "exported {files} files in {:.1} s ({:.0} ms per file): hashing {:.1} s, ExifTool {:.1} s, other {:.1} s; {}",
+        timings.total.as_secs_f64(),
+        timings.total.as_secs_f64() * 1000.0 / files as f64,
+        timings.hashing.as_secs_f64(),
+        timings.exiftool.as_secs_f64(),
+        (timings.total - timings.hashing - timings.exiftool).as_secs_f64(),
+        methods.join("; ")
+    );
+    assert_eq!(snapshot(&scans_root), before);
+    tool.close();
+}
+
+/// A timing with files the size of real scans: 3600 × 2400 JPEGs (a 6×4" print at 600 dpi)
+/// of about 4 MB. Run by hand:
+/// `cargo test --release -p rgscan-app time_realistic_scans -- --ignored --nocapture`
+/// (`RGSCAN_TIMING_PHOTOS` sets how many; 100 by default).
+#[test]
+#[ignore = "slow: run by hand for the timing"]
+fn time_realistic_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans_root = dir.path().join("01 Scans");
+    let scan_folder = scans_root.join("2009-06 Real Size");
+    let archive = dir.path().join("02 Archive");
+    fs::create_dir_all(&scan_folder).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+    let count: u32 =
+        std::env::var("RGSCAN_TIMING_PHOTOS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let mut seed = 12345u32;
+    let first = {
+        // Photo-like detail (noise over gradients), so the JPEG is the size of a real scan.
+        let img = image::RgbImage::from_fn(3600, 2400, |x, y| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let n = (seed >> 24) as u8 / 4;
+            image::Rgb([
+                (x / 15) as u8 / 2 + n,
+                (y / 10) as u8 / 2 + n,
+                ((x + y) / 25) as u8 / 2 + n,
+            ])
+        });
+        let path = scan_folder.join("FastFoto_0001.jpg");
+        let file = fs::File::create(&path).unwrap();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 92)
+            .encode_image(&img)
+            .unwrap();
+        path
+    };
+    for n in 2..=count {
+        fs::copy(&first, scan_folder.join(format!("FastFoto_{n:04}.jpg"))).unwrap();
+    }
+    let size = fs::metadata(&first).unwrap().len();
+    println!("{count} scans of {:.1} MB each", size as f64 / 1e6);
+    let mut tool = start_tool();
+    let job =
+        job_for_folder(&scans_root, &scan_folder, &archive, &mut tool, "Real Size", &["test"]);
+    let outcome =
+        run(&job, &mut tool, &AtomicBool::new(false), |_: &Progress| {}, |_: &ExportRecord| {});
+    let Outcome::Finished { files, timings, .. } = outcome else { panic!("{outcome:?}") };
+    let per = |d: Duration| d.as_secs_f64() * 1000.0 / files as f64;
+    println!(
+        "exported {files} files in {:.1} s: {:.0} ms per file (hashing {:.0} ms, ExifTool {:.0} ms, other {:.0} ms)",
+        timings.total.as_secs_f64(),
+        per(timings.total),
+        per(timings.hashing),
+        per(timings.exiftool),
+        per(timings.total - timings.hashing - timings.exiftool),
+    );
+    tool.close();
+}

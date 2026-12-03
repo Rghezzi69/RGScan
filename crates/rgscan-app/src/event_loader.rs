@@ -225,6 +225,7 @@ mod tests {
                     items: arrangement.records(),
                     event: None,
                     dating: None,
+                    export: None,
                 };
                 let (path, create) = match found {
                     Some((path, _)) => (path, false),

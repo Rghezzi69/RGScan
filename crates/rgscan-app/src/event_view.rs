@@ -16,10 +16,11 @@ use rgscan_core::dating::{DatingFields, ExistingDateDecision};
 use rgscan_core::event_info::{EventInfo, Vocabulary};
 use rgscan_core::model::PhotoItem;
 use rgscan_core::naming::{FrontVersions, NamingItem, Template, TemplateError};
+use rgscan_core::plan::{ExportOptions, ExportPlan, PlanPhoto, build_plan};
 use rgscan_core::preview::{EventInput, EventPreview, PhotoInput, preview};
 use rgscan_core::project::{
-    CurrentItem, FingerprintEntry, PROJECT_SCHEMA_VERSION, Presence, ProjectFile, Reconciled,
-    Rotation, Source,
+    CurrentItem, ExportRecord, FingerprintEntry, PROJECT_SCHEMA_VERSION, Presence, ProjectFile,
+    Reconciled, Rotation, Source,
 };
 use rgscan_core::selection::Selection;
 use rgscan_core::validate::{ArchiveState, Severity};
@@ -138,6 +139,8 @@ pub struct EventView {
     archive_for: Option<(String, String)>,
     /// The archive root and folder last sent to be read.
     pub archive_requested: Option<(String, String)>,
+    /// The event's last export, from its project file (kept and saved back).
+    pub export: Option<ExportRecord>,
     pub selection: Selection,
     pub project: ProjectLink,
     /// Generation of the thumbnail and preview jobs for this event.
@@ -193,6 +196,7 @@ impl EventView {
             archive: ArchiveState::default(),
             archive_for: None,
             archive_requested: None,
+            export: None,
             selection: Selection::default(),
             project,
             generation,
@@ -380,6 +384,33 @@ impl EventView {
             .collect()
     }
 
+    /// The export plan for the event as it is now (SPECIFICATION §10.1 step 2). Connected to
+    /// the window in milestone 4d.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn export_plan(&self, options: &ExportOptions) -> ExportPlan {
+        let orientation = |file: &Option<rgscan_core::model::ScanFile>| {
+            file.as_ref().and_then(|f| self.loaded.metadata_of(&f.name)).and_then(|m| m.orientation)
+        };
+        let photos: Vec<PlanPhoto> = (0..self.len())
+            .map(|pos| {
+                let record = &self.arrangement.get(pos).expect("in range").record;
+                let item = self.item(pos);
+                PlanPhoto {
+                    rotation: record.rotate,
+                    back_rotation: record.rotate_back,
+                    front_orientation: item.and_then(|i| orientation(&i.front)),
+                    enhanced_orientation: item.and_then(|i| orientation(&i.enhanced)),
+                    back_orientation: item.and_then(|i| orientation(&i.back)),
+                    existing: item
+                        .and_then(|i| self.loaded.metadata_of(&i.main_file().name))
+                        .and_then(|m| m.existing_date())
+                        .map(|e| e.value),
+                }
+            })
+            .collect();
+        build_plan(&self.checked, &self.info, self.arrangement.dating().precision, &photos, options)
+    }
+
     /// The number of photos that have an existing capture date.
     pub fn existing_date_count(&self) -> usize {
         (0..self.len()).filter(|&p| self.existing_date(p).is_some()).count()
@@ -429,6 +460,7 @@ impl EventView {
             items: self.arrangement.records(),
             event: Some(self.info.clone()),
             dating: Some(self.arrangement.dating().clone()),
+            export: self.export.clone(),
         }
     }
 

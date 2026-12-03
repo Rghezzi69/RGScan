@@ -67,6 +67,8 @@ pub struct FilePlan {
     pub unchanged: Vec<&'static str>,
     /// The file's own modified (and created) date, with "set file dates" on.
     pub file_date: Option<DateTime>,
+    /// For the processing log only (not part of the fingerprint).
+    pub notes: FileNotes,
 }
 
 /// Everything an export does, in order.
@@ -80,8 +82,23 @@ pub struct ExportPlan {
     pub files: Vec<FilePlan>,
     /// Also write IPTC-IIM: the runner then sets IPTC's character set to UTF-8.
     pub iptc_iim: bool,
+    /// The event's precision, for the log.
+    pub precision: Precision,
     /// A hash of the whole plan: the same plan gives the same fingerprint.
     pub fingerprint: String,
+}
+
+/// What the processing log says about a file, beyond its tags (SPECIFICATION §10.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileNotes {
+    /// The date and time written, or why none is.
+    pub assigned: String,
+    /// RGScan's rotation of this file, in degrees.
+    pub rotation: String,
+    /// The existing-date decision that applies, if the scan has a date.
+    pub decision: String,
+    /// The photo's warnings in the preview.
+    pub warnings: Vec<String>,
 }
 
 /// A photo's own information for the plan, in the preview's order.
@@ -308,6 +325,26 @@ pub fn build_plan(
                 tags,
                 unchanged: if date.is_none() { DATE_TAGS.to_vec() } else { Vec::new() },
                 file_date,
+                notes: FileNotes {
+                    assigned: match (date, kept) {
+                        (Some(d), _) => d.exif(),
+                        (None, true) => "kept: the scan's own date".to_string(),
+                        (None, false) => "none (Unknown precision)".to_string(),
+                    },
+                    rotation: rotation.degrees().to_string(),
+                    decision: match (photo.existing.is_some(), decision) {
+                        (false, _) => String::new(),
+                        (true, Some(ExistingDateDecision::Replace)) => "Replace".into(),
+                        (true, Some(ExistingDateDecision::Keep)) => "Keep existing".into(),
+                        (true, Some(ExistingDateDecision::Exclude)) => "Exclude".into(),
+                        (true, None) => "not chosen".into(),
+                    },
+                    warnings: preview
+                        .issues_of(pos)
+                        .filter(|i| i.severity() == crate::validate::Severity::Warning)
+                        .map(ToString::to_string)
+                        .collect(),
+                },
             });
         }
     }
@@ -318,6 +355,7 @@ pub fn build_plan(
         folder,
         files,
         iptc_iim: options.write_iptc_iim,
+        precision,
         fingerprint,
     }
 }

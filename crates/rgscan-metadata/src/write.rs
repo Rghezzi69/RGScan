@@ -363,6 +363,7 @@ mod tests {
             tags,
             unchanged: Vec::new(),
             file_date: None,
+            notes: Default::default(),
         }
     }
 

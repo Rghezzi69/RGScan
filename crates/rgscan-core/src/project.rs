@@ -26,7 +26,7 @@ use crate::event_info::EventInfo;
 /// - 2 (0.4.0): adds the event's fields, its date settings, anchors and existing-date
 ///   decisions. A version 1 file is read with none of these; they are then taken from the
 ///   folder name and the settings, and saved as version 2 at the next change.
-pub const PROJECT_SCHEMA_VERSION: u32 = 2;
+pub const PROJECT_SCHEMA_VERSION: u32 = 3;
 
 /// The file name ending of project files.
 pub const PROJECT_EXTENSION: &str = ".rgscan.json";
@@ -163,6 +163,51 @@ pub struct ProjectFile {
     /// The event's date settings. `None` in a version 1 file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dating: Option<DatingFields>,
+    /// The event's last export, finished or not (version 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<ExportRecord>,
+}
+
+/// An event's last export (SPECIFICATION §10.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRecord {
+    /// The archive event folder's final name.
+    pub folder: String,
+    /// The fingerprint of the plan exported: a different one now means "changed since
+    /// export".
+    pub plan_fingerprint: String,
+    /// The JSONL processing log's file name, in `_RGScan\logs\`.
+    pub log: String,
+    /// Local time with the UTC offset.
+    pub started: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<String>,
+    /// False while the export is unfinished (failed, cancelled or interrupted): it can be
+    /// resumed.
+    pub complete: bool,
+    /// The files written so far.
+    pub files: usize,
+}
+
+/// Where an event stands with export, for the events list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportStatus {
+    NotExported,
+    /// Started and not finished: it can be resumed if the plan is unchanged.
+    Incomplete,
+    Exported,
+    /// Exported, and changed since (SPECIFICATION §10.3).
+    ChangedSinceExport,
+}
+
+/// The export status of an event whose current plan has `fingerprint`.
+pub fn export_status(record: Option<&ExportRecord>, fingerprint: &str) -> ExportStatus {
+    match record {
+        None => ExportStatus::NotExported,
+        Some(r) if !r.complete => ExportStatus::Incomplete,
+        Some(r) if r.plan_fingerprint == fingerprint => ExportStatus::Exported,
+        Some(_) => ExportStatus::ChangedSinceExport,
+    }
 }
 
 impl ProjectFile {
@@ -355,13 +400,32 @@ mod tests {
             items: vec![rec("FastFoto_0002.jpg", true, 1), rec("FastFoto_0001.jpg", false, 0)],
             event: None,
             dating: None,
+            export: None,
         };
         let back = ProjectFile::from_json(p.to_json().as_bytes()).unwrap();
         assert_eq!(back, p);
         assert!(back.can_update());
-        let newer = p.to_json().replace("\"schema_version\": 2", "\"schema_version\": 3");
+        let newer = p.to_json().replace("\"schema_version\": 3", "\"schema_version\": 4");
         assert!(!ProjectFile::from_json(newer.as_bytes()).unwrap().can_update());
         assert!(ProjectFile::from_json(b"{ not json").is_err());
+    }
+
+    #[test]
+    fn export_status_from_the_last_export() {
+        let record = |complete: bool| ExportRecord {
+            folder: "f".into(),
+            plan_fingerprint: "aaa".into(),
+            log: "l.jsonl".into(),
+            started: "t".into(),
+            finished: complete.then(|| "t2".to_string()),
+            complete,
+            files: 1,
+        };
+        assert_eq!(export_status(None, "aaa"), ExportStatus::NotExported);
+        assert_eq!(export_status(Some(&record(false)), "aaa"), ExportStatus::Incomplete);
+        assert_eq!(export_status(Some(&record(true)), "aaa"), ExportStatus::Exported);
+        assert_eq!(export_status(Some(&record(true)), "bbb"), ExportStatus::ChangedSinceExport);
+        assert_eq!(export_status(Some(&record(false)), "bbb"), ExportStatus::Incomplete);
     }
 
     #[test]
@@ -409,8 +473,18 @@ mod tests {
                 interval: Interval::from_seconds(90).unwrap(),
                 existing_dates: Some(ExistingDateDecision::Replace),
             }),
+            export: Some(ExportRecord {
+                folder: "2009-06-14 Queensland Holiday".into(),
+                plan_fingerprint: "ab12".into(),
+                log: "2009-06-14 Queensland Holiday 2026-12-03 140312.jsonl".into(),
+                started: "2026-12-03T14:03:12+10:00".into(),
+                finished: None,
+                complete: false,
+                files: 3,
+            }),
         };
         let text = p.to_json();
+        assert!(text.contains(r#""complete": false"#), "{text}");
         assert_eq!(ProjectFile::from_json(text.as_bytes()).unwrap(), p);
         // Readable values in the file.
         for part in [

@@ -192,6 +192,7 @@ mod tests {
             items: items.iter().map(|f| ItemRecord::new(*f)).collect(),
             event: None,
             dating: None,
+            export: None,
         }
     }
 

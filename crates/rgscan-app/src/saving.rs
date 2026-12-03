@@ -331,6 +331,7 @@ mod tests {
                 items: items.iter().map(|f| ItemRecord::new(*f)).collect(),
                 event: None,
                 dating: None,
+                export: None,
             },
             store: s.store.clone(),
             source_dir: s.source.clone(),

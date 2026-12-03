@@ -90,6 +90,8 @@ pub struct Opened {
     /// file, or it is a version 1 file).
     event: Option<EventInfo>,
     dating: Option<DatingFields>,
+    /// The event's last export, from its project file.
+    export: Option<rgscan_core::project::ExportRecord>,
     /// The keywords and place names of the other events.
     vocabulary: Vocabulary,
     /// The project files could not be listed.
@@ -584,12 +586,13 @@ impl App {
                     None => Default::default(),
                 };
                 let (current, present) = current_items(&loaded);
-                let (mut event, mut dating) = (None, None);
+                let (mut event, mut dating, mut export) = (None, None, None);
                 let (mut saved, mut project, mut existed) = match index.find(&folder.name) {
                     Some((path, p)) => (
                         {
                             event = p.event.clone();
                             dating = p.dating.clone();
+                            export = p.export.clone();
                             p.items.clone()
                         },
                         ProjectLink {
@@ -607,6 +610,7 @@ impl App {
                     saved = unsaved.items;
                     event = unsaved.event;
                     dating = unsaved.dating;
+                    export = unsaved.export;
                     if project.path.is_none() && path.is_some() {
                         project.id = Some(unsaved.id);
                         project.path = path;
@@ -630,6 +634,7 @@ impl App {
                     index_problem,
                     event,
                     dating,
+                    export,
                     vocabulary,
                 }
             });
@@ -666,6 +671,7 @@ impl App {
             index_problem,
             event,
             dating,
+            export,
             vocabulary,
         } = opened;
         // A new event, or a version 1 project file: from the folder name and the settings.
@@ -726,6 +732,7 @@ impl App {
         let rules = Rules::from_settings(&self.settings);
         let mut view = EventView::new(loaded, reconciled, project, info, dating, rules, generation);
         view.vocabulary = vocabulary;
+        view.export = export;
         // The grid reports its size only when it changes, so a newly opened event starts
         // from the size it has now (at the top, where it is scrolled to below).
         view.set_viewport(0.0, self.grid_size.0, self.grid_size.1);

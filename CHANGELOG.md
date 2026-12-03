@@ -45,6 +45,21 @@ Export.
     a temporary file, is the scan itself or is under the scans root, and any tag name that
     is not a plain `Group:Name`. Values travel with `-ec` escapes. Reading back checks every
     tag, the dates left alone, the image data hash and the file date.
+- Milestone 4c, the export run (not connected to the window yet):
+  - The export as SPECIFICATION §10: free space, the incomplete folder, each file in order
+    (stamp and hash the scan, clear a leftover temporary file, read the scan, write the copy,
+    read it back and verify, check the scan is unchanged, hash the copy, give it its final
+    name, check the scan again, log it), then the folder renamed to its final name. The
+    first failure stops it, removes that file's temporary file and logs the reason.
+  - Resume: checks the plan is unchanged and every logged file is still right, adopts a
+    file renamed but not logged once it checks out, and continues; Cancel finishes the
+    current file.
+  - Progress for the window: "File 123 of 512 · about 4 min left" and the file's name (the
+    maintainer's request, 2026-12-03).
+  - The log records the rename methods used and where the time went (hashing, ExifTool).
+  - Project files are now version 3: they hold the last export (folder, plan fingerprint,
+    log, times, complete or not, files written), for "changed since export" and Resume.
+    Version 2 files still open.
 - Path lengths are measured on the longest path the export uses (the temporary name in the
   incomplete folder): a warning over 250 characters, and an error over what the system
   allows (the maintainer's request, 2026-12-03). The bundled ExifTool 13.64 was checked to
@@ -59,6 +74,8 @@ Export.
   folder (the maintainer's decisions, 2026-12-03). §8.3 (missing files), §9 (the accuracy
   note, IPTC-IIM limits, empty fields, file dates of kept photos); ROADMAP Phase 4.
 - SPECIFICATION §8.2 (path lengths during export) and §11 (`WindowsLongPath`, `-ec`).
+- SPECIFICATION §10.1 (the progress line), §10.3 (Resume after an unlogged rename) and §13
+  (project file version 3).
 
 ## [0.4.0] - 2026-12-03 (Phase 3)
 
