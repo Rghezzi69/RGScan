@@ -3,7 +3,7 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
-## [0.5.0] - Unreleased (Phase 4, in progress)
+## [0.5.0] - 2026-12-05 (Phase 4)
 
 Export.
 
@@ -89,6 +89,12 @@ Export.
   - Project file version 3 also records that only the folder rename is left, and the plan's
     fingerprint when last saved (for the events list). 0.5.0 is not released yet, so the
     version number stays 3.
+- Milestone 4e, checked by the maintainer on Windows: digiKam reads the dates, titles
+  (including "(back)"), descriptions with the accuracy note, keywords, place, creator,
+  copyright and orientation correctly, and a rating digiKam writes leaves the event
+  "Exported"; Explorer's Details pane is right; on the archive's drive (internal NTFS)
+  the native no-replace rename is used for files and the folder, and the folder names are
+  flushed.
 
 ### Changed
 
