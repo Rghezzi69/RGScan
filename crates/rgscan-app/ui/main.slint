@@ -1833,7 +1833,8 @@ export component MainWindow inherits Window {
 
     // Status bar. exiftool-state: 0 starting, 1 running, 2 failed.
     in property <string> summary: "No event open";
-    // "0 errors · 2 warnings" for the open event; checks-state: 0 none, 1 warnings, 2 errors.
+    // "0 errors · 2 warnings" for the open event; checks-state: 0 none, 1 warnings, 2 errors,
+    // 3 exported and unchanged ("Exported 2026-12-04, 11 files").
     in property <string> checks-text;
     in property <int> checks-state;
     in property <string> save-state;
@@ -2298,6 +2299,7 @@ export component MainWindow inherits Window {
                                 text: " · " + root.checks-text;
                                 color: root.checks-state == 2 ? Colours.error
                                     : root.checks-state == 1 ? Colours.warning
+                                    : root.checks-state == 3 ? Colours.ok
                                     : Palette.foreground.with-alpha(0.75);
                             }
                             Rectangle { horizontal-stretch: 1; }

@@ -35,6 +35,11 @@ pub struct ArchiveState {
     /// True if an unfinished export of the event is in the archive
     /// (`<folder>.rgscan-incomplete`): Export then offers Resume or Finish.
     pub incomplete_exists: bool,
+    /// True if the folder of the event's last complete export is there (it may have
+    /// another name than the folder the event would be exported to now). Only its presence is
+    /// read: its files are not checked, since other programs may have written to them since
+    /// (the maintainer's decision, 2026-12-05).
+    pub previous_exists: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,6 +62,9 @@ pub enum Issue {
     FolderExists {
         folder: String,
     },
+    /// The event was exported, its archive folder is still there, and it has changed since
+    /// (SPECIFICATION §10.3).
+    ChangedSinceExport,
     ArchiveUnreadable {
         reason: String,
     },
@@ -156,6 +164,9 @@ impl fmt::Display for Issue {
             Issue::FolderExists { folder } => {
                 write!(f, "The archive already has a folder called \"{folder}\".")
             }
+            Issue::ChangedSinceExport => f.write_str(
+                "Changed since export. To export again, move or rename the archive folder first.",
+            ),
             Issue::EventNameShortened { event } => write!(
                 f,
                 "The event name is shortened to \"{event}\" in the file names, to keep them within {MAX_NAME_CHARS} characters."
@@ -313,6 +324,53 @@ fn period(precision: Precision, date: Option<jiff::civil::Date>) -> Option<Parti
 fn same_period(a: PartialDate, b: PartialDate) -> bool {
     let agree = |x: Option<u8>, y: Option<u8>| x.zip(y).is_none_or(|(x, y)| x == y);
     a.year == b.year && agree(a.month, b.month) && agree(a.day, b.day)
+}
+
+/// The event's last complete export, as the checks need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousExport {
+    /// Its archive event folder.
+    pub folder: String,
+    /// True if the event's export plan is not the one exported.
+    pub changed: bool,
+}
+
+/// Where an exported event stands against the archive (SPECIFICATION §10.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Unchanged, and its archive folder is there: nothing to export.
+    Exported,
+    /// Changed since, and its archive folder is there: it must be moved or renamed first.
+    ChangedSinceExport,
+    /// Its archive folder is no longer there: it can be exported again, with the usual checks.
+    FolderNotFound,
+}
+
+/// Applies the event's last complete export to the issues found by [`validate`], for the
+/// archive read in `archive` (the maintainer's decision, 2026-12-05). Where its folder is
+/// still there, the conflicts with it are not listed: an unchanged event is simply exported,
+/// and a changed one gets one error instead. Returns `None` if the archive could not be read.
+pub fn apply_previous_export(
+    issues: &mut Vec<Issue>,
+    previous: &PreviousExport,
+    folder: &str,
+    archive: &ArchiveState,
+) -> Option<Standing> {
+    if archive.unreadable.is_some() {
+        return None;
+    }
+    if !archive.previous_exists {
+        return Some(Standing::FolderNotFound);
+    }
+    if previous.folder == folder {
+        issues.retain(|i| !matches!(i, Issue::FolderExists { .. } | Issue::FileExists { .. }));
+    }
+    if !previous.changed {
+        return Some(Standing::Exported);
+    }
+    let at = issues.iter().position(|i| i.item().is_some()).unwrap_or(issues.len());
+    issues.insert(at, Issue::ChangedSinceExport);
+    Some(Standing::ChangedSinceExport)
 }
 
 /// True if any issue blocks export.
@@ -479,6 +537,66 @@ mod tests {
             ]
         );
         assert!(issues.iter().all(|i| i.severity() == Severity::Error));
+    }
+
+    /// The maintainer's decision (2026-12-05): an exported event's own archive folder is not a
+    /// conflict. Unchanged, it is simply exported; changed, it gets one error; with its folder
+    /// gone, the usual checks apply.
+    #[test]
+    fn an_exported_event_and_its_archive_folder() {
+        let mut c = Case::new();
+        let folder = "2009-06-14 Queensland Holiday".to_string();
+        c.archive = ArchiveState {
+            folder_exists: true,
+            files: (1..=3).map(|i| format!("{folder} {i:04}.jpg")).collect(),
+            previous_exists: true,
+            ..ArchiveState::default()
+        };
+        let found = c.run();
+        assert_eq!(found.len(), 4, "the folder and its three files, before the export is known");
+        let unchanged = PreviousExport { folder: folder.clone(), changed: false };
+        let changed = PreviousExport { changed: true, ..unchanged.clone() };
+
+        // 1. Exported and unchanged: no conflicts, and nothing to export.
+        let mut issues = found.clone();
+        let standing = apply_previous_export(&mut issues, &unchanged, &folder, &c.archive);
+        assert_eq!(standing, Some(Standing::Exported));
+        assert_eq!(issues, []);
+
+        // 2. Changed since: one error in place of the conflicts.
+        let mut issues = found.clone();
+        let standing = apply_previous_export(&mut issues, &changed, &folder, &c.archive);
+        assert_eq!(standing, Some(Standing::ChangedSinceExport));
+        assert_eq!(issues, [Issue::ChangedSinceExport]);
+        assert_eq!(
+            issues[0].to_string(),
+            "Changed since export. To export again, move or rename the archive folder first."
+        );
+        assert!(blocks_export(&issues));
+        assert_eq!(issues[0].item(), None, "about the event, not one photo");
+
+        // Changed to another folder name: the old folder still blocks, and so does anything
+        // already under the new name.
+        let mut issues = found.clone();
+        let renamed = PreviousExport { folder: "2009-06 Queensland".into(), changed: true };
+        let standing = apply_previous_export(&mut issues, &renamed, &folder, &c.archive);
+        assert_eq!(standing, Some(Standing::ChangedSinceExport));
+        assert_eq!(issues.len(), 5);
+        assert_eq!(issues[1], Issue::ChangedSinceExport, "after the event's own issues");
+
+        // 3. The archive folder is gone: export again, with the usual checks.
+        c.archive = ArchiveState::default();
+        let mut issues = c.run();
+        let standing = apply_previous_export(&mut issues, &changed, &folder, &c.archive);
+        assert_eq!(standing, Some(Standing::FolderNotFound));
+        assert_eq!(issues, []);
+        assert!(!blocks_export(&issues));
+
+        // Nothing is known if the archive can't be read: that error stays.
+        c.archive.unreadable = Some("the archive root was not found".into());
+        let mut issues = c.run();
+        assert_eq!(apply_previous_export(&mut issues, &unchanged, &folder, &c.archive), None);
+        assert!(blocks_export(&issues));
     }
 
     /// The maintainer's decision (2026-12-03): an archive that cannot be read is an error, not

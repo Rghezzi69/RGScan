@@ -23,7 +23,9 @@ use rgscan_core::project::{
     Reconciled, Rotation, Source,
 };
 use rgscan_core::selection::Selection;
-use rgscan_core::validate::{ArchiveState, Severity};
+use rgscan_core::validate::{
+    ArchiveState, PreviousExport, Severity, Standing, apply_previous_export,
+};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
 use crate::event_loader::LoadedEvent;
@@ -142,14 +144,16 @@ pub struct EventView {
     rules: Rules,
     /// The preview table's rows and sort.
     pub table: Table,
-    /// What the archive already holds, read in the background, and the archive root and
-    /// folder name it was read for; used only while they are still the event's.
+    /// What the archive already holds, read in the background, and what it was read for;
+    /// used only while that is still what the event needs.
     archive: ArchiveState,
-    archive_for: Option<(String, String)>,
-    /// The archive root and folder last sent to be read.
-    pub archive_requested: Option<(String, String)>,
+    archive_for: Option<ArchiveQuery>,
+    /// What was last sent to be read.
+    pub archive_requested: Option<ArchiveQuery>,
     /// The event's last export, from its project file (kept and saved back).
     pub export: Option<ExportRecord>,
+    /// Where the event stands if its last export is complete (SPECIFICATION §10.3).
+    pub standing: Option<Standing>,
     pub selection: Selection,
     pub project: ProjectLink,
     /// Generation of the thumbnail and preview jobs for this event.
@@ -162,6 +166,15 @@ pub struct EventView {
     pub columns: usize,
     pub preview: Option<Preview>,
     previews: Vec<(PreviewKey, Option<Image>, String)>,
+}
+
+/// What to read in the archive for an event: the archive root, the folder the event would be
+/// exported to, and the folder of its last complete export, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveQuery {
+    pub root: String,
+    pub folder: String,
+    pub previous: Option<String>,
 }
 
 /// The current items of a loaded event, for [`rgscan_core::project::reconcile`].
@@ -206,6 +219,7 @@ impl EventView {
             archive_for: None,
             archive_requested: None,
             export: None,
+            standing: None,
             selection: Selection::default(),
             project,
             generation,
@@ -273,23 +287,46 @@ impl EventView {
         };
         let mut checked = run(&self.archive);
         // What was read for another folder name (the name or date changed) does not apply.
-        let read_for = (self.rules.archive_root.clone(), checked.names.folder.clone());
-        if self.archive != ArchiveState::default() && self.archive_for.as_ref() != Some(&read_for) {
+        let read_for = self.query_for(&checked.names.folder);
+        let known = self.archive_for.as_ref() == Some(&read_for);
+        if self.archive != ArchiveState::default() && !known {
             checked = run(&ArchiveState::default());
         }
         self.checked = checked;
+        self.standing = None;
+        if let Some(record) = self.export.as_ref().filter(|r| r.complete) {
+            let previous = PreviousExport {
+                folder: record.folder.clone(),
+                changed: record.plan_fingerprint != self.current_plan().fingerprint,
+            };
+            // Until the archive is read, the exported folder is taken to be there: Export
+            // reads it again before doing anything.
+            let assumed = ArchiveState { previous_exists: true, ..ArchiveState::default() };
+            let archive = if known { &self.archive } else { &assumed };
+            let folder = self.checked.names.folder.clone();
+            self.standing =
+                apply_previous_export(&mut self.checked.issues, &previous, &folder, archive);
+        }
         self.table.set_rows(self.table_rows());
     }
 
-    /// The archive root and folder name whose contents the checks need, if there is an
-    /// archive root.
-    pub fn archive_wanted(&self) -> Option<(String, String)> {
-        let (root, folder) = (&self.rules.archive_root, &self.checked.names.folder);
-        (!root.is_empty() && !folder.is_empty()).then(|| (root.clone(), folder.clone()))
+    /// What the checks need read in the archive for the event to go to `folder`.
+    fn query_for(&self, folder: &str) -> ArchiveQuery {
+        ArchiveQuery {
+            root: self.rules.archive_root.clone(),
+            folder: folder.to_string(),
+            previous: self.export.as_ref().filter(|r| r.complete).map(|r| r.folder.clone()),
+        }
+    }
+
+    /// What the checks need read in the archive, if there is an archive root.
+    pub fn archive_wanted(&self) -> Option<ArchiveQuery> {
+        let query = self.query_for(&self.checked.names.folder);
+        (!query.root.is_empty() && !query.folder.is_empty()).then_some(query)
     }
 
     /// The archive folder was read. Returns true if that changed the checks.
-    pub fn archive_read(&mut self, read_for: (String, String), state: ArchiveState) -> bool {
+    pub fn archive_read(&mut self, read_for: ArchiveQuery, state: ArchiveState) -> bool {
         if self.archive_wanted().as_ref() != Some(&read_for)
             || (self.archive_for.as_ref() == Some(&read_for) && self.archive == state)
         {
@@ -1049,5 +1086,110 @@ mod tests {
         );
         assert!(rows[0].destinations.is_empty());
         assert_eq!(rows[1].seq, Some(1));
+    }
+}
+
+#[cfg(test)]
+mod exported_tests {
+    use super::*;
+    use rgscan_core::dates::parse_date;
+    use rgscan_core::project::reconcile;
+    use rgscan_core::validate::Issue;
+    use rgscan_files::archive::read_archive_folder;
+    use rgscan_files::scan::EventFolder;
+
+    /// Reads the archive as the window does, for what the view wants now.
+    fn read(view: &mut EventView) {
+        let q = view.archive_wanted().unwrap();
+        let root = std::path::Path::new(&q.root);
+        let state = read_archive_folder(root, &q.folder, q.previous.as_deref());
+        view.archive_read(q, state);
+    }
+
+    /// The maintainer's decision (2026-12-05, SPECIFICATION §10.3): an exported event's own
+    /// archive folder is not a conflict.
+    #[test]
+    fn an_exported_event_is_shown_as_exported() {
+        let scans = tempfile::tempdir().unwrap();
+        for name in ["FastFoto_0001.jpg", "FastFoto_0002.jpg"] {
+            std::fs::write(scans.path().join(name), b"x").unwrap();
+        }
+        let archive = tempfile::tempdir().unwrap();
+        let folder = EventFolder { name: "2009-06 Trip".into(), path: scans.path().into() };
+        let loaded =
+            crate::event_loader::load_event(&folder, true, |_| Err("no ExifTool".into())).unwrap();
+        let (current, present) = current_items(&loaded);
+        let reconciled = reconcile(&[], &current, &present);
+        let info = EventInfo { name: "Trip".into(), ..EventInfo::default() };
+        let dating = DatingFields {
+            precision: rgscan_core::dates::Precision::Month,
+            start: Some(parse_date("2009-06").unwrap()),
+            ..DatingFields::default()
+        };
+        let link = ProjectLink { can_update: true, ..ProjectLink::default() };
+        let mut rules = Rules::from_settings(&rgscan_core::settings::Settings::default());
+        rules.archive_root = archive.path().to_string_lossy().into_owned();
+        let mut view = EventView::new(loaded, reconciled, link, info, dating, rules, 1);
+
+        // The export, as it leaves the archive.
+        let plan = view.current_plan();
+        let exported = archive.path().join(&plan.folder);
+        std::fs::create_dir(&exported).unwrap();
+        for f in &plan.files {
+            std::fs::write(exported.join(&f.final_name), b"exported").unwrap();
+        }
+        read(&mut view);
+        assert_eq!(view.standing, None, "not exported by RGScan");
+        assert_eq!(view.issue_counts(), (3, 0), "the folder and both files are conflicts");
+
+        view.export = Some(ExportRecord {
+            folder: plan.folder.clone(),
+            plan_fingerprint: plan.fingerprint.clone(),
+            log: "log.jsonl".into(),
+            started: "2026-12-04T10:00:00+10:00".into(),
+            finished: Some("2026-12-04T10:01:00+10:00".into()),
+            complete: true,
+            files: 2,
+            folder_pending: false,
+        });
+        view.recalculate();
+        assert_eq!(view.standing, Some(Standing::Exported), "taken to be there until read");
+        read(&mut view);
+        // 1. Exported, unchanged, folder there: no conflicts.
+        assert_eq!(view.standing, Some(Standing::Exported));
+        assert_eq!(view.issue_counts(), (0, 0));
+
+        // Another program writing to the exported files changes nothing: they aren't checked.
+        std::fs::write(exported.join(&plan.files[0].final_name), b"tags added later").unwrap();
+        view.archive_requested = None;
+        read(&mut view);
+        assert_eq!(view.standing, Some(Standing::Exported));
+
+        // 2. Changed since export, same folder name: one error in place of the conflicts.
+        view.arrangement.toggle_excluded(&std::collections::BTreeSet::from([1]));
+        view.recalculate();
+        assert_eq!(view.standing, Some(Standing::ChangedSinceExport));
+        assert_eq!(view.checked.issues, [Issue::ChangedSinceExport]);
+
+        // Changed to another folder name: the old folder still blocks export.
+        view.arrangement.undo();
+        view.info.name = "Trip north".into();
+        view.recalculate();
+        read(&mut view);
+        assert_ne!(view.checked.names.folder, plan.folder);
+        assert_eq!(view.standing, Some(Standing::ChangedSinceExport));
+        assert_eq!(view.checked.issues, [Issue::ChangedSinceExport]);
+
+        // 3. The archive folder is gone: it can be exported again, with the usual checks.
+        std::fs::remove_dir_all(&exported).unwrap();
+        view.archive_requested = None;
+        read(&mut view);
+        assert_eq!(view.standing, Some(Standing::FolderNotFound));
+        assert_eq!(view.issue_counts(), (0, 0));
+        view.info.name = "Trip".into();
+        view.recalculate();
+        read(&mut view);
+        assert_eq!(view.standing, Some(Standing::FolderNotFound), "unchanged, but gone");
+        assert_eq!(view.issue_counts(), (0, 0));
     }
 }

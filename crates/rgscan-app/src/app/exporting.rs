@@ -18,7 +18,7 @@ use std::time::Duration;
 use rgscan_core::naming::INCOMPLETE_SUFFIX;
 use rgscan_core::plan::check_ready;
 use rgscan_core::project::{ExportRecord, ExportStatus, ProjectFile, export_status};
-use rgscan_core::validate::ArchiveState;
+use rgscan_core::validate::{ArchiveState, Standing};
 use rgscan_files::archive::read_archive_folder;
 use rgscan_files::project_store::RGSCAN_DIR;
 use rgscan_metadata::{ExifTool, bundled_dirs, locate};
@@ -26,6 +26,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use super::{App, post, with_app};
 use crate::ExportForm;
+use crate::event_view::ArchiveQuery;
 use crate::export_run::{ExportJob, FinishJob, Outcome, Progress, finish_folder, run};
 use crate::preview_table::Column;
 
@@ -90,8 +91,43 @@ pub fn list_status(project: &ProjectFile) -> i32 {
     }
 }
 
+/// What RGScan says about an exported event whose archive folder is no longer there.
+pub const FOLDER_NOT_FOUND: &str = "Exported earlier, archive folder not found";
+
+/// "Exported 2026-12-04, 11 files": when the event was last exported, and how many files.
+pub fn exported_text(record: &ExportRecord) -> String {
+    let when = record.finished.as_deref().unwrap_or(&record.started);
+    let date = when.get(..10).unwrap_or(when);
+    format!("Exported {date}, {}", plural(record.files, "file", "files"))
+}
+
+/// The status bar's checks for the open event, and their colour (0 plain, 1 warnings,
+/// 2 errors, 3 exported). An exported, unchanged event shows when it was exported instead
+/// (the maintainer's decision, 2026-12-05).
+pub fn checks_line(
+    standing: Option<Standing>,
+    record: Option<&ExportRecord>,
+    errors: usize,
+    warnings: usize,
+) -> (String, i32) {
+    let counts = super::checks_text(errors, warnings);
+    let state = if errors > 0 { 2 } else { i32::from(warnings > 0) };
+    match (standing, record) {
+        (Some(Standing::Exported), Some(r)) if errors == 0 => (exported_text(r), 3),
+        (Some(Standing::FolderNotFound), _) => (format!("{FOLDER_NOT_FOUND} · {counts}"), state),
+        _ => (counts, state),
+    }
+}
+
 /// The text of the Export button for an event's last export and what the archive holds.
-pub fn export_label(record: Option<&ExportRecord>, archive: &ArchiveState) -> &'static str {
+pub fn export_label(
+    record: Option<&ExportRecord>,
+    archive: &ArchiveState,
+    standing: Option<Standing>,
+) -> &'static str {
+    if standing == Some(Standing::Exported) {
+        return "Already exported";
+    }
     match record {
         Some(r) if !r.complete && r.folder_pending => "Finish export…",
         Some(r) if !r.complete && archive.incomplete_exists => "Resume export…",
@@ -149,6 +185,25 @@ impl App {
         self.refresh_grid();
         if let Some(w) = self.window.upgrade() {
             w.invoke_table_scroll_to(0.0);
+        }
+    }
+
+    /// The line Validate leaves above the photos, for an event that may have been exported.
+    pub(super) fn validate_note(
+        standing: Option<Standing>,
+        record: Option<&ExportRecord>,
+        errors: usize,
+        warnings: usize,
+    ) -> String {
+        match (standing, record) {
+            (Some(Standing::Exported), Some(r)) if errors == 0 => format!(
+                "{}. It hasn't changed since, so there is nothing to export.",
+                exported_text(r)
+            ),
+            (Some(Standing::FolderNotFound), _) => {
+                format!("{FOLDER_NOT_FOUND}. {}", App::validate_text(errors, warnings))
+            }
+            _ => App::validate_text(errors, warnings),
         }
     }
 
@@ -219,8 +274,9 @@ impl App {
         // The unfinished folder of the last export, which may have another name.
         let last = view.export.as_ref().filter(|r| !r.complete).map(|r| r.folder.clone());
         thread::spawn(move || {
-            let state =
-                wanted.as_ref().map(|(root, folder)| read_archive_folder(Path::new(root), folder));
+            let state = wanted
+                .as_ref()
+                .map(|q| read_archive_folder(Path::new(&q.root), &q.folder, q.previous.as_deref()));
             let last_there = last.is_some_and(|name| {
                 archive_root.join(format!("{name}{INCOMPLETE_SUFFIX}")).is_dir()
             });
@@ -231,7 +287,7 @@ impl App {
     fn export_checked(
         &mut self,
         generation: u64,
-        wanted: Option<(String, String)>,
+        wanted: Option<ArchiveQuery>,
         state: Option<ArchiveState>,
         last_there: bool,
     ) {
@@ -311,9 +367,35 @@ impl App {
                     Next::None,
                 )
             }
+            // Exported, unchanged, and its folder is there (the maintainer's decision,
+            // 2026-12-05).
+            (Some(r), _) if view.standing == Some(Standing::Exported) && errors.is_empty() => {
+                show_issues = false;
+                let exported = archive_root.join(&r.folder);
+                let text = format!(
+                    "{}, to:\n{}\nIt hasn't changed since, so there is nothing to export.",
+                    exported_text(r),
+                    exported.display()
+                );
+                session.open_folder = Some(exported);
+                (text, Next::None)
+            }
+            (Some(_), _) if view.standing == Some(Standing::ChangedSinceExport) => {
+                // Its folder is in the archive root, to be moved or renamed.
+                session.open_folder = Some(archive_root.clone());
+                (
+                    "The event has changed since it was exported. RGScan never removes or replaces an exported folder.".into(),
+                    Next::Export,
+                )
+            }
             _ => (
                 format!(
-                    "{} will be written and checked in:\n{}\nThe scans are not changed.",
+                    "{}{} will be written and checked in:\n{}\nThe scans are not changed.",
+                    if view.standing == Some(Standing::FolderNotFound) {
+                        format!("{FOLDER_NOT_FOUND}, so it can be exported again.\n")
+                    } else {
+                        String::new()
+                    },
                     plural(files, "file", "files"),
                     dest.display()
                 ),
@@ -498,6 +580,7 @@ impl App {
             return;
         }
         view.export = Some(record);
+        view.recalculate();
         self.save_project();
     }
 
@@ -664,11 +747,57 @@ mod tests {
 
         let none = ArchiveState::default();
         let there = ArchiveState { incomplete_exists: true, ..ArchiveState::default() };
-        assert_eq!(export_label(None, &there), "Export…");
-        assert_eq!(export_label(Some(&record(false, false)), &there), "Resume export…");
-        assert_eq!(export_label(Some(&record(false, false)), &none), "Export…");
-        assert_eq!(export_label(Some(&record(false, true)), &none), "Finish export…");
-        assert_eq!(export_label(Some(&record(true, false)), &there), "Export…");
+        assert_eq!(export_label(None, &there, None), "Export…");
+        assert_eq!(export_label(Some(&record(false, false)), &there, None), "Resume export…");
+        assert_eq!(export_label(Some(&record(false, false)), &none, None), "Export…");
+        assert_eq!(export_label(Some(&record(false, true)), &none, None), "Finish export…");
+        assert_eq!(export_label(Some(&record(true, false)), &there, None), "Export…");
+        let done = Some(&record(true, false));
+        assert_eq!(export_label(done, &none, Some(Standing::Exported)), "Already exported");
+        assert_eq!(export_label(done, &none, Some(Standing::ChangedSinceExport)), "Export…");
+        assert_eq!(export_label(done, &none, Some(Standing::FolderNotFound)), "Export…");
+    }
+
+    /// The maintainer's decision (2026-12-05): what an exported event shows.
+    #[test]
+    fn an_exported_event_says_so() {
+        let record = ExportRecord {
+            folder: "2003-01 Été à Nouméa".into(),
+            plan_fingerprint: "aaa".into(),
+            log: "l.jsonl".into(),
+            started: "2026-12-04T23:59:30+10:00".into(),
+            finished: Some("2026-12-05T00:00:10+10:00".into()),
+            complete: true,
+            files: 11,
+            folder_pending: false,
+        };
+        let r = Some(&record);
+        assert_eq!(exported_text(&record), "Exported 2026-12-05, 11 files");
+        assert_eq!(
+            checks_line(Some(Standing::Exported), r, 0, 0),
+            ("Exported 2026-12-05, 11 files".into(), 3)
+        );
+        assert_eq!(
+            checks_line(Some(Standing::FolderNotFound), r, 0, 1),
+            ("Exported earlier, archive folder not found · 0 errors · 1 warning".into(), 1)
+        );
+        assert_eq!(
+            checks_line(Some(Standing::ChangedSinceExport), r, 1, 0),
+            ("1 error · 0 warnings".into(), 2)
+        );
+        assert_eq!(checks_line(None, None, 0, 0), ("0 errors · 0 warnings".into(), 0));
+        assert_eq!(
+            App::validate_note(Some(Standing::Exported), r, 0, 0),
+            "Exported 2026-12-05, 11 files. It hasn't changed since, so there is nothing to export."
+        );
+        assert_eq!(
+            App::validate_note(Some(Standing::FolderNotFound), r, 0, 0),
+            "Exported earlier, archive folder not found. Checked: no errors or warnings. Ready to export."
+        );
+        assert_eq!(
+            App::validate_note(None, None, 0, 0),
+            "Checked: no errors or warnings. Ready to export."
+        );
     }
 
     #[test]

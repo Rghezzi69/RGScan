@@ -94,6 +94,15 @@ Export.
 
 - The export options (creator, copyright, file dates) now also count as a change to the
   event's plan, so changing them in Settings shows "changed since export".
+- An exported event's own archive folder is no longer reported as a conflict (the
+  maintainer's decision, 2026-12-05). Only whether the folder is there is checked, not its
+  files:
+  - unchanged: "Exported 2026-12-04, 11 files" in green, and the button reads **Already
+    exported** (disabled);
+  - changed since export: one error, "Changed since export. To export again, move or
+    rename the archive folder first.", instead of one per file;
+  - folder gone: "Exported earlier, archive folder not found", and it can be exported
+    again with the usual checks.
 
 ### Docs
 
@@ -108,6 +117,7 @@ Export.
 - SPECIFICATION §10.1 (flushing, the folder in use and Finish), §10.2 step 5 (flush before
   the rename), §10.3 (Resume and Finish offered from the window), §12.1 (Validate, Export,
   the dialog and the events-list icons) and §13 (the new project fields).
+- SPECIFICATION §10.3: how an exported event is checked against the archive.
 
 ## [0.4.0] - 2026-12-03 (Phase 3)
 

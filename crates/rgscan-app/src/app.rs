@@ -35,7 +35,8 @@ use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 
 use crate::event_loader::{LoadedEvent, load_event};
 use crate::event_view::{
-    EventView, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED, ROLE_FRONT, Rules, current_items,
+    ArchiveQuery, EventView, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED, ROLE_FRONT, Rules,
+    current_items,
 };
 use crate::exiftool_service::{ExifToolService, Status};
 
@@ -745,6 +746,7 @@ impl App {
         let mut view = EventView::new(loaded, reconciled, project, info, dating, rules, generation);
         view.vocabulary = vocabulary;
         view.export = export;
+        view.recalculate();
         // The grid reports its size only when it changes, so a newly opened event starts
         // from the size it has now (at the top, where it is scrolled to below).
         view.set_viewport(0.0, self.grid_size.0, self.grid_size.1);
@@ -810,13 +812,21 @@ impl App {
             .into(),
         );
         let (errors, warnings) = view.issue_counts();
-        w.set_checks_text(checks_text(errors, warnings).into());
-        w.set_checks_state(if errors > 0 { 2 } else { i32::from(warnings > 0) });
+        let record = view.export.as_ref();
+        let (checks, state) = exporting::checks_line(view.standing, record, errors, warnings);
+        w.set_checks_text(checks.into());
+        w.set_checks_state(state);
         if self.validate_note {
-            w.set_photos_message(App::validate_text(errors, warnings).into());
+            w.set_photos_message(
+                App::validate_note(view.standing, record, errors, warnings).into(),
+            );
         }
-        w.set_export_label(exporting::export_label(view.export.as_ref(), view.archive()).into());
-        w.set_can_export(view.project.can_update && view.len() > 0);
+        w.set_export_label(exporting::export_label(record, view.archive(), view.standing).into());
+        w.set_can_export(
+            view.project.can_update
+                && view.len() > 0
+                && view.standing != Some(rgscan_core::validate::Standing::Exported),
+        );
         let selection_has_anchor = view.selection.selected().iter().any(|&p| view.has_anchor(p));
         w.set_selection_has_anchor(selection_has_anchor);
         self.show_checks();
@@ -885,23 +895,22 @@ impl App {
         view.archive_requested = Some(wanted.clone());
         let generation = view.generation;
         thread::spawn(move || {
-            let result = read_archive_folder(Path::new(&wanted.0), &wanted.1);
+            let result = read_archive_folder(
+                Path::new(&wanted.root),
+                &wanted.folder,
+                wanted.previous.as_deref(),
+            );
             post(move |app| app.archive_checked(generation, wanted, result));
         });
     }
 
-    fn archive_checked(
-        &mut self,
-        generation: u64,
-        read_for: (String, String),
-        state: ArchiveState,
-    ) {
+    fn archive_checked(&mut self, generation: u64, read_for: ArchiveQuery, state: ArchiveState) {
         let Some(view) = self.view.as_mut() else { return };
         if view.generation != generation {
             return;
         }
         if let Some(reason) = &state.unreadable {
-            tracing::warn!("could not read the archive folder {}: {reason}", read_for.1);
+            tracing::warn!("could not read the archive folder {}: {reason}", read_for.folder);
         }
         if view.archive_read(read_for, state) {
             self.refresh_grid();
