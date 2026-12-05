@@ -19,8 +19,8 @@ use rgscan_core::naming::{FrontVersions, NamingItem, Template, TemplateError};
 use rgscan_core::plan::{ExportOptions, ExportPlan, PlanPhoto, build_plan};
 use rgscan_core::preview::{EventInput, EventPreview, PhotoInput, preview};
 use rgscan_core::project::{
-    CurrentItem, ExportRecord, FingerprintEntry, PROJECT_SCHEMA_VERSION, Presence, ProjectFile,
-    Reconciled, Rotation, Source,
+    CurrentItem, ExportRecord, FingerprintEntry, Moving, PROJECT_SCHEMA_VERSION, Presence,
+    ProjectFile, Reconciled, Rotation, SourceFolder,
 };
 use rgscan_core::selection::Selection;
 use rgscan_core::validate::{
@@ -152,6 +152,8 @@ pub struct EventView {
     pub archive_requested: Option<ArchiveQuery>,
     /// The event's last export, from its project file (kept and saved back).
     pub export: Option<ExportRecord>,
+    /// Photos moved in or out, from its project file (kept and saved back).
+    pub membership: Membership,
     /// Where the event stands if its last export is complete (SPECIFICATION §10.3).
     pub standing: Option<Standing>,
     pub selection: Selection,
@@ -166,6 +168,31 @@ pub struct EventView {
     pub columns: usize,
     pub preview: Option<Preview>,
     previews: Vec<(PreviewKey, Option<Image>, String)>,
+}
+
+/// What a project file records about photos moved into or out of the event (ROADMAP Phase
+/// 5), kept as it was loaded and saved back unchanged until moves are made in the window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Membership {
+    pub taken: Vec<String>,
+    pub moving: Option<Moving>,
+    /// The source folders other than the home folder.
+    pub other_sources: Vec<SourceFolder>,
+}
+
+impl Membership {
+    pub fn of(project: &ProjectFile) -> Self {
+        Self {
+            taken: project.taken.clone(),
+            moving: project.moving.clone(),
+            other_sources: project
+                .sources
+                .iter()
+                .filter(|s| project.home.as_deref() != Some(s.folder.as_str()))
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 /// What to read in the archive for an event: the archive root, the folder the event would be
@@ -220,6 +247,7 @@ impl EventView {
             archive_requested: None,
             export: None,
             standing: None,
+            membership: Membership::default(),
             selection: Selection::default(),
             project,
             generation,
@@ -476,6 +504,7 @@ impl EventView {
                 let record = &self.arrangement.get(pos).expect("in range").record;
                 let item = self.item(pos);
                 PlanPhoto {
+                    source_folder: self.loaded.folder.name.clone(),
                     rotation: record.rotate,
                     back_rotation: record.rotate_back,
                     front_orientation: item.and_then(|i| orientation(&i.front)),
@@ -532,12 +561,17 @@ impl EventView {
             })
             .collect();
         fingerprint.sort_by(|a, b| a.name.cmp(&b.name));
+        let folder = self.loaded.folder.name.clone();
+        let mut sources = vec![SourceFolder { folder: folder.clone(), fingerprint }];
+        sources.extend(self.membership.other_sources.iter().cloned());
         ProjectFile {
             schema_version: PROJECT_SCHEMA_VERSION,
             id: self.project.id.clone().unwrap_or_default(),
-            source: Source { folder: self.loaded.folder.name.clone() },
-            fingerprint,
+            home: Some(folder),
+            sources,
             items: self.arrangement.records(),
+            taken: self.membership.taken.clone(),
+            moving: self.membership.moving.clone(),
             event: Some(self.info.clone()),
             dating: Some(self.arrangement.dating().clone()),
             export: self.export.clone(),
@@ -985,6 +1019,24 @@ mod tests {
         assert_eq!(view.project_file().dating.unwrap().precision, Precision::Year);
         view.arrangement.undo();
         assert_eq!(view.project_file().dating, Some(dating));
+
+        // Version 4: the home folder and its fingerprint, and what the project records about
+        // photos moved in or out, are saved back as they were loaded.
+        let p = view.project_file();
+        assert_eq!(p.home.as_deref(), Some("2009-06 Trip"));
+        assert_eq!(p.sources.len(), 1);
+        assert_eq!(p.sources[0].folder, "2009-06 Trip");
+        assert_eq!(p.sources[0].fingerprint[0].name, "a.jpg");
+        let mut loaded = p.clone();
+        loaded.taken = vec!["b.jpg".into()];
+        loaded.moving = Some(Moving { from: "other-1".into(), items: Vec::new() });
+        loaded
+            .sources
+            .push(SourceFolder { folder: "2009-07 Other".into(), fingerprint: Vec::new() });
+        view.membership = Membership::of(&loaded);
+        let saved = view.project_file();
+        assert_eq!((&saved.taken, &saved.moving), (&loaded.taken, &loaded.moving));
+        assert_eq!(saved.sources, loaded.sources);
     }
 
     /// ROADMAP Phase 3: the preview matches the spec for every precision.

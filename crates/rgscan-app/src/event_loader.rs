@@ -106,7 +106,7 @@ mod tests {
     use rgscan_core::arrangement::{Arrangement, Side};
     use rgscan_core::folder_name::Precision;
     use rgscan_core::model::IgnoreReason;
-    use rgscan_core::project::{PROJECT_SCHEMA_VERSION, ProjectFile, Rotation, Source, reconcile};
+    use rgscan_core::project::{ProjectFile, Rotation, reconcile};
     use rgscan_files::project_store::{ProjectStore, SaveRequest};
     use rgscan_files::scan::{list_events, list_scans_root};
     use rgscan_files::thumb_cache::ThumbCache;
@@ -218,15 +218,8 @@ mod tests {
                 arrangement.move_to(&BTreeSet::from([0]), arrangement.len());
                 let id = format!("{}-{saved:08x}", event.name.replace('\'', "_"));
                 let project = ProjectFile {
-                    schema_version: PROJECT_SCHEMA_VERSION,
-                    id: id.clone(),
-                    source: Source { folder: event.name.clone() },
-                    fingerprint: Vec::new(),
                     items: arrangement.records(),
-                    event: None,
-                    dating: None,
-                    export: None,
-                    plan_fingerprint: None,
+                    ..ProjectFile::for_folder(id.clone(), event.name.clone())
                 };
                 let (path, create) = match found {
                     Some((path, _)) => (path, false),

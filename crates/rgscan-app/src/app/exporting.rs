@@ -728,15 +728,9 @@ mod tests {
             folder_pending: pending,
         };
         let project = |export: Option<ExportRecord>, now: Option<&str>| ProjectFile {
-            schema_version: rgscan_core::project::PROJECT_SCHEMA_VERSION,
-            id: "x".into(),
-            source: rgscan_core::project::Source { folder: "f".into() },
-            fingerprint: Vec::new(),
-            items: Vec::new(),
-            event: None,
-            dating: None,
             export,
             plan_fingerprint: now.map(str::to_string),
+            ..ProjectFile::for_folder("x", "f")
         };
         assert_eq!(list_status(&project(None, None)), 1);
         assert_eq!(list_status(&project(Some(record(true, false)), Some("aaa"))), 2);

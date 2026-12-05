@@ -295,7 +295,7 @@ pub fn failed_notice_prefix(event: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rgscan_core::project::{ItemRecord, PROJECT_SCHEMA_VERSION, Source};
+    use rgscan_core::project::ItemRecord;
     use rgscan_files::ScansGuard;
     use std::fs;
 
@@ -324,15 +324,8 @@ mod tests {
             folder_name: "2009-06 Queensland Holiday".into(),
             path: None,
             project: ProjectFile {
-                schema_version: PROJECT_SCHEMA_VERSION,
-                id: String::new(),
-                source: Source { folder: "2009-06 Queensland Holiday".into() },
-                fingerprint: Vec::new(),
                 items: items.iter().map(|f| ItemRecord::new(*f)).collect(),
-                event: None,
-                dating: None,
-                export: None,
-                plan_fingerprint: None,
+                ..ProjectFile::for_folder(String::new(), "2009-06 Queensland Holiday")
             },
             store: s.store.clone(),
             source_dir: s.source.clone(),

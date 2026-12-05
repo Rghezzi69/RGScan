@@ -2,10 +2,11 @@
 //! The project file of one event (SPECIFICATION §13), and matching it against the event's scan
 //! folder as it is now.
 //!
-//! A project file records the event's source folder, a fingerprint of that folder (file names
-//! and sizes), and the photo items in order with their exclusions and rotations. Items are
-//! known by their main file's name (the front, or the enhanced copy or back if there is no
-//! front).
+//! A project file records the scan folders the event takes photos from (usually one, its home
+//! folder), a fingerprint of each (file names and sizes), and the photo items in order with
+//! their choices. Items are known by their scan folder and their main file's name (the front,
+//! or the enhanced copy or back if there is no front). [`crate::membership`] says which event
+//! each item belongs to, and moves items between events.
 //!
 //! Items are never dropped because their files are missing (the maintainer's decision,
 //! 2026-12-01). A missing item keeps its place, exclusion and rotation, and comes back as it
@@ -26,7 +27,12 @@ use crate::event_info::EventInfo;
 /// - 2 (0.4.0): adds the event's fields, its date settings, anchors and existing-date
 ///   decisions. A version 1 file is read with none of these; they are then taken from the
 ///   folder name and the settings, and saved as version 2 at the next change.
-pub const PROJECT_SCHEMA_VERSION: u32 = 3;
+/// - 3 (0.5.0): adds the last export.
+/// - 4 (0.6.0): an event can take photos from several scan folders (`home`, `sources`, each
+///   item's `folder`), and records its home-folder items moved to other events (`taken`) and
+///   a move still being saved (`moving`). A version 1 to 3 file is read as the home event of
+///   its one folder.
+pub const PROJECT_SCHEMA_VERSION: u32 = 4;
 
 /// The file name ending of project files.
 pub const PROJECT_EXTENSION: &str = ".rgscan.json";
@@ -97,6 +103,10 @@ impl<'de> Deserialize<'de> for Rotation {
 pub struct ItemRecord {
     /// The item's main file name, such as `FastFoto_0001.jpg`.
     pub file: String,
+    /// The scan folder it is in, relative to the scans root, if that is not the event's home
+    /// folder (version 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub excluded: bool,
     /// Rotation of the front and its enhanced copy.
@@ -121,6 +131,7 @@ impl ItemRecord {
     pub fn new(file: impl Into<String>) -> Self {
         Self {
             file: file.into(),
+            folder: None,
             excluded: false,
             rotate: Rotation::NONE,
             rotate_back: Rotation::NONE,
@@ -130,12 +141,27 @@ impl ItemRecord {
     }
 }
 
-/// Where the event's scans are.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Source {
-    /// The scan folder, relative to the scans root, with `/` between folders. Relative, so the
-    /// project still matches when the drive letter changes.
+/// A photo item anywhere under the scans root: its scan folder and its main file name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ItemRef {
+    /// The scan folder, relative to the scans root, with `/` between folders; `""` for scans
+    /// directly in the scans root.
     pub folder: String,
+    /// The item's main file name.
+    pub file: String,
+}
+
+/// One scan folder the event takes photos from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFolder {
+    /// The scan folder, relative to the scans root, with `/` between folders (`""` for scans
+    /// directly in the scans root). Relative, so the project still matches when the drive
+    /// letter changes.
+    pub folder: String,
+    /// The folder's scan files when the project was last saved (names and sizes), so a
+    /// renamed folder can be recognised.
+    #[serde(default)]
+    pub fingerprint: Vec<FingerprintEntry>,
 }
 
 /// One scan file as it was when the project was last saved.
@@ -145,18 +171,36 @@ pub struct FingerprintEntry {
     pub size: u64,
 }
 
+/// A move of photo items into this event that is still being saved (SPECIFICATION §13): the
+/// event they came from has not been saved without them yet. Recovery finishes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moving {
+    /// The project id of the event they came from.
+    pub from: String,
+    pub items: Vec<ItemRef>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectFile {
     pub schema_version: u32,
     /// The project's own name, also its file name without `.rgscan.json`.
     pub id: String,
-    pub source: Source,
-    /// The scan files when the project was last saved (names and sizes).
+    /// The scan folder whose own event this is (its photos belong here unless moved to another
+    /// event). `None` for an event made by moving photos to a new event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    /// The scan folders the event takes photos from: the home folder first, if any.
     #[serde(default)]
-    pub fingerprint: Vec<FingerprintEntry>,
+    pub sources: Vec<SourceFolder>,
     /// The photo items in order. Missing items are kept.
     #[serde(default)]
     pub items: Vec<ItemRecord>,
+    /// Main file names of home-folder items moved to other events (version 4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken: Vec<String>,
+    /// A move into this event still being saved (version 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Moving>,
     /// The event's name, description, keywords and place. `None` in a version 1 file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<EventInfo>,
@@ -171,6 +215,22 @@ pub struct ProjectFile {
     /// show "changed since export" without opening the event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_fingerprint: Option<String>,
+}
+
+/// What [`ProjectFile::to_json`] writes: the project, plus the home folder in the place
+/// RGScan 0.5.0 and older read it, so they see a project made by a newer version (and leave
+/// it alone) rather than one they cannot read.
+#[derive(Serialize)]
+struct Written<'a> {
+    #[serde(flatten)]
+    project: &'a ProjectFile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<OldSource<'a>>,
+}
+
+#[derive(Serialize)]
+struct OldSource<'a> {
+    folder: &'a str,
 }
 
 /// An event's last export (SPECIFICATION §10.3).
@@ -230,13 +290,65 @@ impl ProjectFile {
     }
 
     pub fn to_json(&self) -> String {
-        let mut text = serde_json::to_string_pretty(self).expect("a project always serialises");
+        let written = Written {
+            project: self,
+            source: self.home.as_deref().map(|folder| OldSource { folder }),
+        };
+        let mut text = serde_json::to_string_pretty(&written).expect("a project always serialises");
         text.push('\n');
         text
     }
 
+    /// Reads a project file of any version. Versions 1 to 3 had one `source` folder and its
+    /// `fingerprint`: that folder becomes the home folder and the only source.
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(crate::text::strip_utf8_bom(bytes)).map_err(|e| e.to_string())
+        let mut value: serde_json::Value =
+            serde_json::from_slice(crate::text::strip_utf8_bom(bytes))
+                .map_err(|e| e.to_string())?;
+        if let Some(map) = value.as_object_mut()
+            && !map.contains_key("sources")
+            && let Some(source) = map.remove("source")
+        {
+            let folder = source.get("folder").cloned().ok_or("the source has no folder")?;
+            let fingerprint = map.remove("fingerprint").unwrap_or_else(|| serde_json::json!([]));
+            map.insert("home".into(), folder.clone());
+            map.insert(
+                "sources".into(),
+                serde_json::json!([{ "folder": folder, "fingerprint": fingerprint }]),
+            );
+        }
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    /// A new, empty project for the home event of `folder`.
+    pub fn for_folder(id: impl Into<String>, folder: impl Into<String>) -> Self {
+        let folder = folder.into();
+        Self {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            id: id.into(),
+            home: Some(folder.clone()),
+            sources: vec![SourceFolder { folder, fingerprint: Vec::new() }],
+            ..Self::default()
+        }
+    }
+
+    /// The scan folder of one of this event's items.
+    pub fn folder_of<'a>(&'a self, item: &'a ItemRecord) -> &'a str {
+        item.folder
+            .as_deref()
+            .or(self.home.as_deref())
+            .or_else(|| self.sources.first().map(|s| s.folder.as_str()))
+            .unwrap_or("")
+    }
+
+    /// The item an item record stands for.
+    pub fn item_ref(&self, item: &ItemRecord) -> ItemRef {
+        ItemRef { folder: self.folder_of(item).to_string(), file: item.file.clone() }
+    }
+
+    /// The source folder entry for `folder`, if the event takes photos from it.
+    pub fn source(&self, folder: &str) -> Option<&SourceFolder> {
+        self.sources.iter().find(|s| s.folder == folder)
     }
 }
 
@@ -408,8 +520,13 @@ mod tests {
         let p = ProjectFile {
             schema_version: PROJECT_SCHEMA_VERSION,
             id: "2009-06 Queensland Holiday-0000abcd".into(),
-            source: Source { folder: "2009-06 Queensland Holiday".into() },
-            fingerprint: vec![FingerprintEntry { name: "FastFoto_0001.jpg".into(), size: 10 }],
+            home: Some("2009-06 Queensland Holiday".into()),
+            sources: vec![SourceFolder {
+                folder: "2009-06 Queensland Holiday".into(),
+                fingerprint: vec![FingerprintEntry { name: "FastFoto_0001.jpg".into(), size: 10 }],
+            }],
+            taken: Vec::new(),
+            moving: None,
             items: vec![rec("FastFoto_0002.jpg", true, 1), rec("FastFoto_0001.jpg", false, 0)],
             event: None,
             dating: None,
@@ -419,7 +536,7 @@ mod tests {
         let back = ProjectFile::from_json(p.to_json().as_bytes()).unwrap();
         assert_eq!(back, p);
         assert!(back.can_update());
-        let newer = p.to_json().replace("\"schema_version\": 3", "\"schema_version\": 4");
+        let newer = p.to_json().replace("\"schema_version\": 4", "\"schema_version\": 5");
         assert!(!ProjectFile::from_json(newer.as_bytes()).unwrap().can_update());
         assert!(ProjectFile::from_json(b"{ not json").is_err());
     }
@@ -474,8 +591,13 @@ mod tests {
         let p = ProjectFile {
             schema_version: PROJECT_SCHEMA_VERSION,
             id: "x".into(),
-            source: Source { folder: "2009-06 Queensland Holiday".into() },
-            fingerprint: Vec::new(),
+            home: Some("2009-06 Queensland Holiday".into()),
+            sources: vec![SourceFolder {
+                folder: "2009-06 Queensland Holiday".into(),
+                fingerprint: Vec::new(),
+            }],
+            taken: Vec::new(),
+            moving: None,
             items: vec![rec("FastFoto_0001.jpg", false, 0), anchored],
             event: Some(EventInfo {
                 name: "Queensland Holiday".into(),
@@ -527,6 +649,88 @@ mod tests {
         ] {
             assert!(ProjectFile::from_json(text.replace(good, bad).as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    /// Version 4 (0.6.0): a version 3 file is read as the home event of its one folder.
+    #[test]
+    fn a_version_3_file_is_the_home_event_of_its_folder() {
+        // As written by RGScan 0.5.0.
+        let v3 = r#"{
+  "schema_version": 3,
+  "id": "2009-06 Queensland Holiday-0000abcd",
+  "source": { "folder": "2009-06 Queensland Holiday" },
+  "fingerprint": [ { "name": "FastFoto_0001.jpg", "size": 10 } ],
+  "items": [ { "file": "FastFoto_0001.jpg", "rotate": 90 } ],
+  "plan_fingerprint": "ab12"
+}"#;
+        let p = ProjectFile::from_json(v3.as_bytes()).unwrap();
+        assert!(p.can_update());
+        assert_eq!(p.home.as_deref(), Some("2009-06 Queensland Holiday"));
+        assert_eq!(
+            p.sources,
+            [SourceFolder {
+                folder: "2009-06 Queensland Holiday".into(),
+                fingerprint: vec![FingerprintEntry { name: "FastFoto_0001.jpg".into(), size: 10 }],
+            }]
+        );
+        assert_eq!(p.folder_of(&p.items[0]), "2009-06 Queensland Holiday");
+        assert!(p.taken.is_empty() && p.moving.is_none());
+        assert_eq!(p.plan_fingerprint.as_deref(), Some("ab12"));
+        assert!(ProjectFile::from_json(br#"{"schema_version":3,"id":"x","source":{}}"#).is_err());
+    }
+
+    /// A version 4 file round-trips, and keeps the home folder where RGScan 0.5.0 reads it, so
+    /// 0.5.0 sees a project made by a newer version and leaves it alone.
+    #[test]
+    fn version_4_round_trips_and_older_versions_leave_it_alone() {
+        let mut p = ProjectFile::for_folder("home-1", "2009-06 Queensland Holiday");
+        p.items = vec![
+            rec("FastFoto_0001.jpg", false, 0),
+            ItemRecord {
+                folder: Some("2009-07 Brisbane".into()),
+                ..rec("FastFoto_0001.jpg", true, 2)
+            },
+        ];
+        p.sources.push(SourceFolder { folder: "2009-07 Brisbane".into(), fingerprint: Vec::new() });
+        p.taken = vec!["FastFoto_0002.jpg".into()];
+        p.moving = Some(Moving {
+            from: "brisbane-2".into(),
+            items: vec![ItemRef {
+                folder: "2009-07 Brisbane".into(),
+                file: "FastFoto_0001.jpg".into(),
+            }],
+        });
+        let text = p.to_json();
+        assert_eq!(ProjectFile::from_json(text.as_bytes()).unwrap(), p);
+        assert_eq!(p.folder_of(&p.items[1]), "2009-07 Brisbane");
+
+        // What RGScan 0.5.0 needs to read it: the schema version, the id and `source`.
+        #[derive(Deserialize)]
+        struct Old {
+            schema_version: u32,
+            source: OldFolder,
+        }
+        #[derive(Deserialize)]
+        struct OldFolder {
+            folder: String,
+        }
+        let old: Old = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (old.schema_version, old.source.folder.as_str()),
+            (4, "2009-06 Queensland Holiday")
+        );
+
+        // An event made by moving photos has no home folder, and no `source` for 0.5.0, which
+        // then lists it as unreadable and leaves it alone.
+        let mut split = ProjectFile { home: None, ..ProjectFile::for_folder("split-3", "x") };
+        split.sources[0].folder = "2009-07 Brisbane".into();
+        split.items = vec![ItemRecord {
+            folder: Some("2009-07 Brisbane".into()),
+            ..ItemRecord::new("a.jpg")
+        }];
+        let text = split.to_json();
+        assert!(!text.contains("\"source\""), "{text}");
+        assert_eq!(ProjectFile::from_json(text.as_bytes()).unwrap(), split);
     }
 
     #[test]

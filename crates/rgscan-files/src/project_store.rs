@@ -76,10 +76,11 @@ fn folder_key(folder: &str) -> String {
 }
 
 impl ProjectIndex {
-    /// The project of a scan folder (its path relative to the scans root, with `/`).
+    /// The home event's project of a scan folder (its path relative to the scans root, with
+    /// `/`).
     pub fn find(&self, folder: &str) -> Option<&(PathBuf, ProjectFile)> {
         let key = folder_key(folder);
-        self.projects.iter().find(|(_, p)| folder_key(&p.source.folder) == key)
+        self.projects.iter().find(|(_, p)| p.home.as_deref().is_some_and(|h| folder_key(h) == key))
     }
 }
 
@@ -163,7 +164,7 @@ impl ProjectStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rgscan_core::project::{ItemRecord, PROJECT_SCHEMA_VERSION, Source};
+    use rgscan_core::project::{ItemRecord, PROJECT_SCHEMA_VERSION};
 
     struct Setup {
         _dir: tempfile::TempDir,
@@ -185,15 +186,8 @@ mod tests {
 
     fn project(folder: &str, items: &[&str]) -> ProjectFile {
         ProjectFile {
-            schema_version: PROJECT_SCHEMA_VERSION,
-            id: format!("{folder}-00000001"),
-            source: Source { folder: folder.into() },
-            fingerprint: Vec::new(),
             items: items.iter().map(|f| ItemRecord::new(*f)).collect(),
-            event: None,
-            dating: None,
-            export: None,
-            plan_fingerprint: None,
+            ..ProjectFile::for_folder(format!("{folder}-00000001"), folder)
         }
     }
 

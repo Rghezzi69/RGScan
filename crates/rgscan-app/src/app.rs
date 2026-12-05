@@ -35,8 +35,8 @@ use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 
 use crate::event_loader::{LoadedEvent, load_event};
 use crate::event_view::{
-    ArchiveQuery, EventView, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED, ROLE_FRONT, Rules,
-    current_items,
+    ArchiveQuery, EventView, Membership, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED,
+    ROLE_FRONT, Rules, current_items,
 };
 use crate::exiftool_service::{ExifToolService, Status};
 
@@ -94,6 +94,8 @@ pub struct Opened {
     dating: Option<DatingFields>,
     /// The event's last export, from its project file.
     export: Option<rgscan_core::project::ExportRecord>,
+    /// Photos moved in or out, from its project file.
+    membership: Membership,
     /// The keywords and place names of the other events.
     vocabulary: Vocabulary,
     /// The project files could not be listed.
@@ -457,7 +459,11 @@ impl App {
                         statuses = index
                             .projects
                             .iter()
-                            .map(|(_, p)| (folder_key(&p.source.folder), exporting::list_status(p)))
+                            .filter_map(|(_, p)| {
+                                // Events made by moving photos are listed from Phase 5c.
+                                let home = p.home.as_deref()?;
+                                Some((folder_key(home), exporting::list_status(p)))
+                            })
                             .collect();
                         for (path, e) in index.unreadable {
                             tracing::warn!("unreadable project file {}: {e}", path.display());
@@ -600,12 +606,14 @@ impl App {
                 };
                 let (current, present) = current_items(&loaded);
                 let (mut event, mut dating, mut export) = (None, None, None);
+                let mut membership = Membership::default();
                 let (mut saved, mut project, mut existed) = match index.find(&folder.name) {
                     Some((path, p)) => (
                         {
                             event = p.event.clone();
                             dating = p.dating.clone();
                             export = p.export.clone();
+                            membership = Membership::of(p);
                             p.items.clone()
                         },
                         ProjectLink {
@@ -620,6 +628,7 @@ impl App {
                     }
                 };
                 if let Some((unsaved, path)) = unsaved {
+                    membership = Membership::of(&unsaved);
                     saved = unsaved.items;
                     event = unsaved.event;
                     dating = unsaved.dating;
@@ -636,7 +645,7 @@ impl App {
                     index
                         .projects
                         .iter()
-                        .filter(|(_, p)| folder_key(&p.source.folder) != this)
+                        .filter(|(_, p)| p.home.as_deref().map(folder_key) != Some(this.clone()))
                         .filter_map(|(_, p)| p.event.as_ref()),
                 );
                 Opened {
@@ -648,6 +657,7 @@ impl App {
                     event,
                     dating,
                     export,
+                    membership,
                     vocabulary,
                 }
             });
@@ -685,6 +695,7 @@ impl App {
             event,
             dating,
             export,
+            membership,
             vocabulary,
         } = opened;
         // A new event, or a version 1 project file: from the folder name and the settings.
@@ -746,6 +757,7 @@ impl App {
         let mut view = EventView::new(loaded, reconciled, project, info, dating, rules, generation);
         view.vocabulary = vocabulary;
         view.export = export;
+        view.membership = membership;
         view.recalculate();
         // The grid reports its size only when it changes, so a newly opened event starts
         // from the size it has now (at the top, where it is scrolled to below).

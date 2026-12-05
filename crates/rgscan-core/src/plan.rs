@@ -59,6 +59,9 @@ pub struct FilePlan {
     pub role: Role,
     /// The scan, by its name in the scan folder.
     pub source: String,
+    /// The scan folder it is in, relative to the scans root, with `/` between folders (`""`
+    /// for scans directly in the scans root).
+    pub source_folder: String,
     pub final_name: String,
     /// `<final name without extension>.rgscan-tmp.<ext>`.
     pub temp_name: String,
@@ -104,6 +107,9 @@ pub struct FileNotes {
 /// A photo's own information for the plan, in the preview's order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanPhoto {
+    /// The scan folder the photo's files are in, relative to the scans root, with `/`
+    /// between folders (`""` for scans directly in the scans root).
+    pub source_folder: String,
     pub rotation: Rotation,
     pub back_rotation: Rotation,
     /// The files' own EXIF orientation (1–8), by role.
@@ -280,6 +286,7 @@ pub fn build_plan(
             }
             tags.push(tag("XMP-iptcExt:DigitalSourceType", DIGITAL_SOURCE_TYPE));
             tags.push(tag("XMP-xmpMM:PreservedFileName", d.source.clone()));
+            tags.push(tag("XMP-dc:Source", source_path(&photo.source_folder, &d.source)));
             let (rotation, own) = match d.role {
                 Role::Front => (photo.rotation, photo.front_orientation),
                 Role::Enhanced => (photo.rotation, photo.enhanced_orientation),
@@ -320,6 +327,7 @@ pub fn build_plan(
                 seq,
                 role: d.role,
                 source: d.source.clone(),
+                source_folder: photo.source_folder.clone(),
                 final_name: d.name.clone(),
                 temp_name: temp_name(&d.name),
                 tags,
@@ -358,6 +366,13 @@ pub fn build_plan(
         precision,
         fingerprint,
     }
+}
+
+/// A scan's path relative to the scans root, with `/` between folders, for `XMP-dc:Source`:
+/// file names repeat across folders, so the name alone does not trace a photo (the
+/// maintainer's decision, 2026-12-05).
+pub fn source_path(folder: &str, file: &str) -> String {
+    if folder.is_empty() { file.to_string() } else { format!("{folder}/{file}") }
 }
 
 /// SHA-256 of the plan's contents, as hex.
@@ -431,7 +446,13 @@ mod tests {
                     PhotoInput { files: file(1, true), ..PhotoInput::default() },
                     PhotoInput { files: file(2, false), ..PhotoInput::default() },
                 ],
-                photos: vec![PlanPhoto::default(), PlanPhoto::default()],
+                photos: vec![
+                    PlanPhoto {
+                        source_folder: "2009-06 Queensland Holiday".into(),
+                        ..PlanPhoto::default()
+                    };
+                    2
+                ],
                 options: options(),
             }
         }
@@ -501,6 +522,14 @@ mod tests {
         assert_eq!(values(back, "XMP-photoshop:State"), Vec::<&str>::new(), "only if entered");
         assert_eq!(values(back, "XMP-iptcExt:DigitalSourceType"), [DIGITAL_SOURCE_TYPE]);
         assert_eq!(values(back, "XMP-xmpMM:PreservedFileName"), ["FastFoto_0001_b.jpg"]);
+        // The maintainer's decision (2026-12-05): the path in the scans root, as names repeat.
+        assert_eq!(
+            values(back, "XMP-dc:Source"),
+            ["2009-06 Queensland Holiday/FastFoto_0001_b.jpg"]
+        );
+        assert_eq!(back.source_folder, "2009-06 Queensland Holiday");
+        assert_eq!(source_path("", "FastFoto_0001.jpg"), "FastFoto_0001.jpg", "loose scans");
+        assert_eq!(source_path("Box 1/2009-06", "a.jpg"), "Box 1/2009-06/a.jpg");
         assert_eq!(values(back, "EXIF:Orientation"), Vec::<&str>::new(), "not rotated");
         assert_eq!(values(back, "XMP-dc:Creator"), Vec::<&str>::new());
         assert!(back.unchanged.is_empty());

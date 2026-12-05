@@ -12,6 +12,7 @@ pub mod event_info;
 pub mod folder_name;
 pub mod grouping;
 pub mod launch;
+pub mod membership;
 pub mod model;
 pub mod naming;
 pub mod paths;

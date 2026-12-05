@@ -3,6 +3,43 @@
 
 Notable changes to RGScan, newest first. Dates are when the version was released.
 
+## [0.6.0] - Unreleased (Phase 5, in progress)
+
+Moving photos between events, loose scans, renamed folders.
+
+### Added
+
+- Milestone 5a, the model in `rgscan-core` (nothing new in the window yet):
+  - Project files are now version 4. An event can take photos from several scan folders, so
+    items are known by their folder and main file name, and `FastFoto_0001.jpg` from two
+    folders can be in one event.
+  - The file records the event's home folder and each source folder with its fingerprint,
+    the home-folder items moved to other events, and a move still being saved. Version 1 to
+    3 files are read as the home event of their folder.
+  - Version 4 files of home events keep the home folder where RGScan 0.5.0 reads it, so
+    0.5.0 leaves them alone as made by a newer version.
+  - Moving photos between events (the maintainer's decisions, 2026-12-05): one operation, to
+    a new event or an existing one, also used to move them back. Each photo keeps its
+    choices. The receiving event is saved first, then the giving one; an interrupted move is
+    finished later.
+  - A check across all project files: a scan in two events, or moved out of its home event
+    and in none, is found.
+  - Moves are refused while an event is exported with its archive folder there, has an
+    unfinished export, or was made by a newer RGScan.
+
+### Changed
+
+- Every exported file also gets `XMP-dc:Source`, the scan's path relative to the scans root
+  (for example `2009-06 Queensland Holiday/FastFoto_0001.jpg`), since FastFoto names repeat
+  across folders (the maintainer's decision, 2026-12-05). `XMP-xmpMM:PreservedFileName`
+  stays the file name. This changes every export plan's fingerprint, so an event exported
+  with 0.5.0 shows "changed since export".
+
+### Docs
+
+- SPECIFICATION §9 (`XMP-dc:Source`) and §13 (project file version 4); ROADMAP Phase 5 (the
+  maintainer's decisions) and Phase 6 (a search and filter box for the events list).
+
 ## [0.5.0] - 2026-12-05 (Phase 4)
 
 Export.
