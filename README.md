@@ -32,7 +32,7 @@ cargo run -p rgscan-samples -- "C:/RGScan samples/01 Scans"
 ```
 
 Add `--large` to make a 1,000-photo event as well, for checking that a large event stays
-responsive.
+responsive, and `--loose` to put 6 loose scans directly in the scans root.
 
 To keep a test run away from your real settings, set `RGSCAN_CONFIG_DIR` to a scratch folder
 first (shown here in PowerShell). RGScan then keeps its settings and log there, and says so in

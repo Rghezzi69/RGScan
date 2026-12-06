@@ -273,6 +273,26 @@ pub fn make_large_event(root: &Path, count: u32, size: Size) -> Result<Made, Str
     Ok(made)
 }
 
+/// Puts `count` loose scans directly in the scans root (`FastFoto_0101.jpg` …, a back with the
+/// first), as when a batch was scanned without a subject prompt (ROADMAP Phase 5d).
+pub fn make_loose_scans(root: &Path, count: u32, size: Size) -> Result<Made, String> {
+    let mut made = Made { folders: 0, files: 0 };
+    for n in 101..101 + count {
+        for (side, suffix) in [(Side::Front, ""), (Side::Back, "_b")] {
+            if side == Side::Back && n != 101 {
+                continue;
+            }
+            let path = root.join(format!("FastFoto_{n:04}{suffix}.jpg"));
+            if path.exists() {
+                return Err(format!("{} already exists.", path.display()));
+            }
+            draw(size, 30, n, side).save(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            made.files += 1;
+        }
+    }
+    Ok(made)
+}
+
 fn write_tags(files: &[(PathBuf, Vec<String>)]) -> Result<(), String> {
     let cmd = locate(None, &bundled_dirs()).map_err(|e| e.to_string())?;
     let mut tool = ExifTool::start(&cmd).map_err(|e| e.to_string())?;
@@ -391,6 +411,23 @@ fn draw_number(img: &mut RgbImage, number: u32, ink: Rgb<u8>, corner: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn makes_loose_scans_in_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = make_loose_scans(dir.path(), 3, Size::Tiny).unwrap();
+        assert_eq!(made, Made { folders: 0, files: 4 });
+        let mut names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["FastFoto_0101.jpg", "FastFoto_0101_b.jpg", "FastFoto_0102.jpg", "FastFoto_0103.jpg"]
+        );
+        assert!(make_loose_scans(dir.path(), 1, Size::Tiny).is_err(), "never overwrites");
+    }
 
     #[test]
     fn refuses_a_folder_that_is_not_empty() {

@@ -75,6 +75,7 @@ FastFoto batches will not always match events, especially for an unsorted collec
 - Loose scans (directly in the scans root, shown as a warning since Phase 1) could be split into events.
 - Renamed event folders: when a folder with no project is opened, look for an unattached project (one whose source folder no longer exists) with a matching fingerprint, and offer to reconnect it.
 - The maintainer's decisions (2026-12-05): one **Move to** operation, to a new event (split) or an existing one, also used to move items back, with **Add photos from…** as a shortcut for moving all of another event's items; both projects are saved together, with recovery after an interruption, and the undo history of both events is cleared after a move; moves are refused while either event is exported with its archive folder there, or has an unfinished export; new scans in a folder go to its home event; loose scans appear as an entry that can only be moved from; a renamed folder is offered for reconnection when at least 90% of its recorded files match and only one project qualifies; a new event copies the fields of the one it was split from; every exported file gets `XMP-dc:Source`, its path relative to the scans root.
+- The maintainer's decisions (2026-12-06): a folder whose photos have all moved opens normally; an event made by moving photos that has none left keeps its project file but isn't listed, and in 5e it is never listed among "projects whose folders weren't found" or offered for reconnecting; photos returned by Bring back are not announced as new photos.
 - The maintainer's request (2026-12-06): **Bring back to this event** for photos moved out of their home event that no event holds (one confirmed operation; they return at the end), and a ⚠ "N photos in no event" mark on that folder in the events list.
 
 **Done when:** split and merged events export correctly, and no source file can be archived twice.
@@ -83,6 +84,7 @@ FastFoto batches will not always match events, especially for an unsorted collec
 
 - Installers and archives as for RGView (`cargo-packager` for Windows/macOS, tar.gz for Linux, ZIP). Third-party notices via `cargo-about`, including ExifTool's licence.
 - A search and filter box for the events list (the maintainer's request, 2026-12-05).
+- A type-to-filter box in the Move to… and Add photos from… dialogs, sharing the events-list search (the maintainer's request, 2026-12-06).
 - App icon, Help → About, short user guide in README with the recommended FastFoto settings (below).
 - Windows Sandbox clean-install test. Mac and Linux builds marked untested unless tested.
 - GitHub release.

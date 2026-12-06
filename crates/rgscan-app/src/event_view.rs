@@ -169,6 +169,9 @@ pub struct EventView {
     pub key: PathBuf,
     /// Its key in the events list's statuses.
     pub status_key: String,
+    /// The loose scans in the scans root (Phase 5d): shown so photos can be moved out of
+    /// them, never saved or exported.
+    pub loose: bool,
     /// Its name in messages: the folder, or the event's name.
     pub name: String,
     /// Generation of the thumbnail and preview jobs for this event.
@@ -365,6 +368,7 @@ impl EventView {
             key,
             status_key,
             name,
+            loose: false,
             generation,
             thumbs: HashMap::new(),
             failed: HashSet::new(),
@@ -542,7 +546,9 @@ impl EventView {
                 let entry = self.arrangement.get(pos).expect("in range");
                 let item = self.item(pos);
                 // Files of another folder than the main one are shown with their folder.
-                let folder = entry.record.folder.as_ref().map(|f| format!("{f}/"));
+                let folder = entry.record.folder.as_ref().map(|f| {
+                    if f.is_empty() { "Scans root/".to_string() } else { format!("{f}/") }
+                });
                 let folder = folder.unwrap_or_default();
                 let sources: Vec<String> = match item {
                     Some(i) => i.files().map(|(_, f)| format!("{folder}{}", f.name)).collect(),
@@ -979,7 +985,12 @@ impl EventView {
                 }
             }
             if self.loaded.sources.len() > 1 {
-                rows.push(row("Scan folder", self.folder_of(pos), false));
+                let folder = self.folder_of(pos);
+                rows.push(row(
+                    "Scan folder",
+                    crate::moving::folder_label(&folder).to_string(),
+                    false,
+                ));
             }
             let main = self.metadata(pos, &item.main_file().name);
             let date = main.and_then(|m| m.existing_date());
@@ -1664,5 +1675,49 @@ mod several_folders_tests {
         let view = open(root, TRIP, Some(&trip), &[&trip, &beach]);
         assert_eq!(view.len(), 4);
         assert_eq!(view.issue_counts(), (0, 0), "{:?}", view.checked.issues);
+    }
+}
+
+/// ROADMAP Phase 5d: an event with a photo moved out of the loose scans in the scans root.
+#[cfg(test)]
+mod loose_tests {
+    use super::*;
+    use crate::event_loader::{load_sources, sources_to_load};
+    use rgscan_files::scan::EventFolder;
+
+    #[test]
+    fn an_event_shows_and_exports_a_loose_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("2009-06 Trip")).unwrap();
+        std::fs::write(root.join("2009-06 Trip").join("FastFoto_0001.jpg"), b"trip").unwrap();
+        std::fs::write(root.join("FastFoto_0101.jpg"), b"loose").unwrap();
+        std::fs::write(root.join("FastFoto_0102.jpg"), b"loose, not moved").unwrap();
+        let mut trip = ProjectFile::for_folder("trip", "2009-06 Trip");
+        trip.items = vec![
+            ItemRecord::new("FastFoto_0001.jpg"),
+            ItemRecord { folder: Some(String::new()), ..ItemRecord::new("FastFoto_0101.jpg") },
+        ];
+        trip.sources.push(SourceFolder::default());
+        let event = EventFolder { name: "2009-06 Trip".into(), path: root.join("2009-06 Trip") };
+        let sources = sources_to_load(&event, Some(&trip), Some(root));
+        assert_eq!(sources[1].folder.path, root, "the scans root itself");
+        let loaded = load_sources(&sources, true, |_| Err("no ExifTool".into())).unwrap();
+        let reconciled = reconcile_loaded(&loaded, true, &trip.items);
+        let info = EventInfo { name: "Trip".into(), ..EventInfo::default() };
+        let rules = Rules::from_settings(&rgscan_core::settings::Settings::default());
+        let link = ProjectLink { can_update: true, ..ProjectLink::default() };
+        let mut view =
+            EventView::new(loaded, reconciled, link, info, DatingFields::default(), rules, 1);
+        view.membership = Membership::of(&trip);
+        view.recalculate();
+        assert_eq!(view.len(), 2, "only the loose scan the event has");
+        assert_eq!(view.table_rows()[1].sources, ["Scans root/FastFoto_0101.jpg"]);
+        assert_eq!(view.thumb_jobs()[1].path, root.join("FastFoto_0101.jpg"));
+        let plan = view.current_plan();
+        assert_eq!(plan.files[1].source_folder, "");
+        let source = plan.files[1].tags.iter().find(|t| t.tag == "XMP-dc:Source").unwrap();
+        assert_eq!(source.value, "FastFoto_0101.jpg");
+        assert_eq!(view.project_file().sources[1].folder, "");
     }
 }

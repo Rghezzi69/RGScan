@@ -8,18 +8,19 @@
 //! record is cleared ([`rgscan_core::membership`]). If RGScan stops in between, or the second
 //! save fails, [`recover_moves`] finishes the move at the next Refresh.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use rgscan_core::dating::DatingFields;
 use rgscan_core::event_info::EventInfo;
+use rgscan_core::grouping::group;
 use rgscan_core::membership::{
     MembershipProblem, check, finish_move, folder_key, move_items, move_refusal, recover,
 };
 use rgscan_core::paths::CASE_INSENSITIVE;
-use rgscan_core::project::{ItemRef, PROJECT_SCHEMA_VERSION, ProjectFile, project_id};
+use rgscan_core::project::{ItemRecord, ItemRef, PROJECT_SCHEMA_VERSION, ProjectFile, project_id};
 use rgscan_files::project_store::{ProjectIndex, ProjectStore, SaveRequest};
-use rgscan_files::scan::EventFolder;
+use rgscan_files::scan::{EventFolder, read_event_folder};
 use rgscan_metadata::FolderMetadata;
 
 use crate::event_loader::{folder_path, load_sources, main_folder, sources_to_load};
@@ -30,6 +31,9 @@ use crate::event_view::{event_label, reconcile_loaded};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Folder(EventFolder),
+    /// The scans directly in the scans root that are in no event yet (ROADMAP Phase 5d). Photos
+    /// can only be moved out of it.
+    Loose,
     Project(String),
 }
 
@@ -156,6 +160,23 @@ fn resolve(
             },
             None => return Err("That event's project file was not found.".into()),
         },
+        Party::Other(Target::Loose) => Resolved {
+            project: ProjectFile {
+                schema_version: PROJECT_SCHEMA_VERSION,
+                id: LOOSE_ID.into(),
+                sources: vec![rgscan_core::project::SourceFolder::default()],
+                items: loose_items(index, root, req.grouping)?
+                    .into_iter()
+                    .map(|(file, _)| ItemRecord {
+                        folder: Some(String::new()),
+                        ..ItemRecord::new(file)
+                    })
+                    .collect(),
+                event: Some(EventInfo { name: LOOSE_NAME.into(), ..EventInfo::default() }),
+                ..ProjectFile::default()
+            },
+            path: None,
+        },
     })
 }
 
@@ -201,6 +222,9 @@ pub fn run_move(req: &MoveRequest, mut random: impl FnMut() -> u32) -> Result<Mo
     let mut from = resolve(&req.from, &index, req, &mut random).map_err(refused)?;
     let mut to = resolve(&req.to, &index, req, &mut random).map_err(refused)?;
     let (from_name, to_name) = (event_label(&from.project), event_label(&to.project));
+    if to.project.id == LOOSE_ID {
+        return Err(refused("Photos can't be moved into the loose scans.".into()));
+    }
     if let Some(r) =
         move_refusal(&from.project, archive_folder_there(&from.project, &req.archive_root))
     {
@@ -237,14 +261,18 @@ pub fn run_move(req: &MoveRequest, mut random: impl FnMut() -> u32) -> Result<Mo
     if stop(&mut saves) {
         return Err(stopped());
     }
-    // 2. The giving event, without them.
-    let from_path = save(&req.store, root, &from.project, from.path.as_ref()).map_err(|reason| {
-        MoveFailed {
-            message: format!(
-                "The photos are in \"{to_name}\" now, but \"{from_name}\" could not be saved because {reason}. The move is finished at the next Refresh (F5) once it can be saved."
-            ),
-            changed: true,
-        }
+    // 2. The giving event, without them. The loose scans have no project file: the photos are
+    // simply in an event now.
+    let saved_from = if from.project.id == LOOSE_ID {
+        Ok(root.clone())
+    } else {
+        save(&req.store, root, &from.project, from.path.as_ref())
+    };
+    let from_path = saved_from.map_err(|reason| MoveFailed {
+        message: format!(
+            "The photos are in \"{to_name}\" now, but \"{from_name}\" could not be saved because {reason}. The move is finished at the next Refresh (F5) once it can be saved."
+        ),
+        changed: true,
     })?;
     if stop(&mut saves) {
         return Err(stopped());
@@ -363,7 +391,7 @@ pub fn list_note(p: Option<&Listed>) -> (String, bool) {
     }
     if p.home.is_none() {
         let note = match &p.sources[..] {
-            [one] => format!("Photos from {one}"),
+            [one] => format!("Photos from {}", folder_label(one)),
             many => format!("Photos from {} folders", many.len()),
         };
         return (note, false);
@@ -416,4 +444,44 @@ mod tests;
 /// Why nothing was moved: a scan folder of one of the events isn't there.
 fn unavailable(folder: &str) -> String {
     format!("The scan folder {folder} isn't available, so nothing was moved.")
+}
+
+/// The id the loose scans stand under while photos are moved out of them. Never saved.
+pub const LOOSE_ID: &str = "loose-scans";
+
+/// The loose scans' name in the events list and in messages.
+pub const LOOSE_NAME: &str = "Loose scans";
+
+/// The scan files directly in the scans root that some event has (the folder `""`).
+pub fn claimed_loose(index: &ProjectIndex) -> HashSet<String> {
+    index
+        .projects
+        .iter()
+        .flat_map(|(_, p)| {
+            p.items.iter().filter(|r| p.folder_of(r).is_empty()).map(|r| r.file.clone())
+        })
+        .collect()
+}
+
+/// The photo items directly in the scans root that are in no event yet: each one's main file
+/// and all its files, in the folder's order.
+pub fn loose_items(
+    index: &ProjectIndex,
+    root: &Path,
+    grouping: bool,
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    let listing = read_event_folder(root)
+        .map_err(|e| format!("The scans root {} could not be read: {e}", root.display()))?;
+    let claimed = claimed_loose(index);
+    Ok(group(listing.files, grouping)
+        .items
+        .into_iter()
+        .map(|i| (i.main_file().name.clone(), i.files().map(|(_, f)| f.name.clone()).collect()))
+        .filter(|(_, files): &(String, Vec<String>)| !files.iter().any(|f| claimed.contains(f)))
+        .collect())
+}
+
+/// A scan folder's name for the window: the scans root itself is "the scans root".
+pub fn folder_label(folder: &str) -> &str {
+    if folder.is_empty() { "the scans root" } else { folder }
 }

@@ -15,7 +15,9 @@ use rgscan_files::project_store::ProjectStore;
 use slint::{ModelRc, SharedString, VecModel};
 
 use super::{App, ListEntry, post, some_names, with_app};
-use crate::moving::{MoveFailed, MoveRequest, Moved, Party, bring_back, random_u32, run_move};
+use crate::moving::{
+    MoveFailed, MoveRequest, Moved, Party, Target, bring_back, random_u32, run_move,
+};
 
 /// What the Move dialog is for.
 #[derive(Debug, Clone)]
@@ -89,7 +91,12 @@ impl App {
             .entries
             .iter()
             .filter(|e| Some(&e.key) != current.as_ref())
-            .filter(|e| !matches!(kind, Kind::AddFrom) || e.kind != 2)
+            .filter(|e| match kind {
+                // The loose scans can only be moved out of (Phase 5d).
+                Kind::MoveTo { .. } => e.kind != 3,
+                Kind::AddFrom => e.kind != 2,
+                Kind::BringBack { .. } => true,
+            })
             .cloned()
             .collect();
         let mut labels = choices;
@@ -98,7 +105,8 @@ impl App {
                 if e.kind == 1 { format!("{} ({})", e.name, e.note) } else { e.name.clone() }
             }));
         }
-        let name = format!("{} (2)", self.open_event_name());
+        let loose = self.view.as_ref().is_some_and(|v| v.loose);
+        let name = if loose { String::new() } else { format!("{} (2)", self.open_event_name()) };
         self.move_dialog = Some(MoveDialog { kind, events, waiting: false });
         w.set_move_title(title.into());
         w.set_move_ok_label(ok.into());
@@ -174,19 +182,27 @@ impl App {
         };
         let choice = w.get_move_choice().max(0) as usize;
         let this = self.open_event_name();
-        let after = " Both events are saved, and the undo history of both is cleared.";
+        let loose = self.view.as_ref().is_some_and(|v| v.loose);
+        // The loose scans have no project file or undo history (Phase 5d).
+        let after = if loose {
+            " The event is saved."
+        } else {
+            " Both events are saved, and the undo history of both is cleared."
+        };
         let target = self.move_target(choice).cloned();
         let (text, mut ok, asks_name) = match &dialog.kind {
             Kind::MoveTo { items } if target.is_none() => {
                 let name = w.get_move_name().trim().to_string();
-                (
+                let copied = if loose { "" } else { ", with the same dates and details" };
+                let text = if name.is_empty() {
+                    "Type a name for the new event.".to_string()
+                } else {
                     format!(
-                        "Moves {} from \"{this}\" to a new event called \"{name}\", with the same dates and details.{after}",
+                        "Moves {} from \"{this}\" to a new event called \"{name}\"{copied}.{after}",
                         photos(items.len())
-                    ),
-                    !name.is_empty(),
-                    true,
-                )
+                    )
+                };
+                (text, !name.is_empty(), true)
             }
             Kind::MoveTo { items } => (
                 format!(
@@ -200,8 +216,13 @@ impl App {
             Kind::AddFrom => match &target {
                 Some(t) => (
                     format!(
-                        "Moves all the photos of \"{}\" to the end of \"{this}\". Each keeps its rotation, exclusion and dates.{after}",
-                        t.name
+                        "Moves all the photos of \"{}\" to the end of \"{this}\". Each keeps its rotation, exclusion and dates.{}",
+                        t.name,
+                        if t.kind == 3 {
+                            " The event is saved, and its undo history is cleared."
+                        } else {
+                            after
+                        }
                     ),
                     true,
                     false,
@@ -286,8 +307,12 @@ impl App {
         if project.id.is_empty() {
             project.id = project_id(&view.name, random_u32());
         }
-        let open =
-            Party::Open { project: Box::new(project.clone()), path: view.project.path.clone() };
+        // The loose scans have no project: they are resolved from the scans root (Phase 5d).
+        let open = if view.loose {
+            Party::Other(Target::Loose)
+        } else {
+            Party::Open { project: Box::new(project.clone()), path: view.project.path.clone() }
+        };
         let store = ProjectStore::new(&archive_root, self.guard.clone());
         let current = view.key.clone();
         let name = self.open_event_name();
@@ -305,13 +330,14 @@ impl App {
         w.set_move_open(false);
         self.moving = true;
         w.set_can_edit(false);
+        w.set_can_move(false);
         w.set_save_state("Moving photos…".into());
         match dialog.kind {
-            Kind::BringBack { .. } => {
+            Kind::BringBack { files } => {
                 let Some(path) = view.project.path.clone() else { return };
                 thread::spawn(move || {
                     let result = bring_back(&store, &scans_root, &project, &path);
-                    post(move |app| app.brought_back(current, result));
+                    post(move |app| app.brought_back(current, files, result));
                 });
             }
             Kind::MoveTo { items } => {
@@ -365,7 +391,15 @@ impl App {
         self.refresh_events();
     }
 
-    fn brought_back(&mut self, current: PathBuf, result: Result<usize, String>) {
+    fn brought_back(
+        &mut self,
+        current: PathBuf,
+        files: Vec<String>,
+        result: Result<usize, String>,
+    ) {
+        // They come back as "new" photos: no notice about that (the maintainer's request,
+        // 2026-12-06).
+        self.quiet_added = files;
         self.moving = false;
         let Some(w) = self.window.upgrade() else { return };
         match result {

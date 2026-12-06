@@ -688,7 +688,7 @@ impl App {
         let Some(w) = self.window.upgrade() else { return };
         self.export = None;
         w.global::<ExportForm>().set_stage(0);
-        w.set_can_edit(self.view.as_ref().is_some_and(|v| v.project.can_update));
+        w.set_can_edit(self.view.as_ref().is_some_and(|v| v.project.can_update && !v.loose));
         w.invoke_focus_main();
         self.refresh_grid();
     }

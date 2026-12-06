@@ -33,13 +33,16 @@ use rgscan_files::{AppDirs, OwnAreas, ScansGuard};
 use slint::platform::Key;
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 
-use crate::event_loader::{LoadedEvent, load_sources, main_folder, sources_to_load};
+use crate::event_loader::{Keep, LoadedEvent, load_sources, main_folder, sources_to_load};
 use crate::event_view::{
     ArchiveQuery, Claims, EventView, Membership, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED,
     ROLE_FRONT, Rules, claims_for, reconcile_loaded,
 };
 use crate::exiftool_service::{ExifToolService, Status};
-use crate::moving::{Listed, Target, list_note, listed, recover_moves, same_folder};
+use crate::moving::{
+    LOOSE_NAME, Listed, Target, claimed_loose, folder_label, list_note, listed, loose_items,
+    recover_moves, same_folder,
+};
 
 mod exporting;
 mod forms;
@@ -101,7 +104,11 @@ pub struct ListEntry {
 
 /// The events list: every scan folder, then every event made by moving photos that still has
 /// photos, in name order.
-fn list_entries(folders: &[EventFolder], listed: &[Listed]) -> Vec<ListEntry> {
+fn list_entries(
+    folders: &[EventFolder],
+    listed: &[Listed],
+    loose: Option<&(PathBuf, usize)>,
+) -> Vec<ListEntry> {
     let mut entries: Vec<ListEntry> = folders
         .iter()
         .map(|f| {
@@ -133,6 +140,21 @@ fn list_entries(folders: &[EventFolder], listed: &[Listed]) -> Vec<ListEntry> {
         });
     }
     entries.sort_by(|a, b| rgscan_core::grouping::natural_cmp(&a.name, &b.name));
+    // The loose scans first, while any are in no event (Phase 5d).
+    if let Some((root, n)) = loose.filter(|(_, n)| *n > 0) {
+        entries.insert(
+            0,
+            ListEntry {
+                name: format!("{LOOSE_NAME} ({n})"),
+                target: Target::Loose,
+                key: root.clone(),
+                status_key: "#loose".into(),
+                kind: 3,
+                note: "In the scans root, in no event yet".into(),
+                note_warning: true,
+            },
+        );
+    }
     entries
 }
 
@@ -157,6 +179,8 @@ pub struct Opened {
     project: ProjectLink,
     /// Which event, and its name.
     key: PathBuf,
+    /// The loose scans (Phase 5d): photos can only be moved out; nothing is saved.
+    loose: bool,
     status_key: String,
     name: String,
     /// A project file was found for this event.
@@ -197,6 +221,8 @@ pub struct App {
     /// them.
     folders: Vec<EventFolder>,
     listed: Vec<Listed>,
+    /// The scans root and how many photo items in it are in no event (Phase 5d).
+    loose: Option<(PathBuf, usize)>,
     entries: Vec<ListEntry>,
     /// A move is being saved: editing, moving and recovery wait.
     moving: bool,
@@ -204,6 +230,8 @@ pub struct App {
     move_dialog: Option<moving_ui::MoveDialog>,
     /// Open this event once the list has been read again (after a move).
     reopen: Option<PathBuf>,
+    /// Photos just brought back: not announced as new when the event is read again.
+    quiet_added: Vec<String>,
     /// The events list status of the events that have a project file, by their status key
     /// ([`folder_key`] of a folder, `#` and the id of an event made by moving photos):
     /// 1 in progress, 2 exported, 3 changed since export, 4 export unfinished.
@@ -334,10 +362,12 @@ impl App {
             validated: None,
             folders: Vec::new(),
             listed: Vec::new(),
+            loose: None,
             entries: Vec::new(),
             moving: false,
             move_dialog: None,
             reopen: None,
+            quiet_added: Vec::new(),
             statuses: HashMap::new(),
             listing: 0,
             open: None,
@@ -539,6 +569,7 @@ impl App {
             self.settings.archive_root.as_ref().map(|a| ProjectStore::new(a, self.guard.clone()));
         // Not while a move is being saved, nor while the open event has changes on their way.
         let may_recover = !self.moving && !self.pending.any_pending();
+        let grouping = self.settings.group_suffixes;
         thread::spawn(move || {
             let result = list_scans_root(&root).map_err(|e| {
                 tracing::warn!("listing {}: {e}", root.display());
@@ -548,6 +579,7 @@ impl App {
             let mut problems = Vec::new();
             let mut projects = Vec::new();
             let mut recovered = Vec::new();
+            let mut loose = None;
             if let Some(store) = store {
                 if may_recover {
                     match recover_moves(&store, &root) {
@@ -574,6 +606,10 @@ impl App {
                             })
                             .collect();
                         projects = listed(&index);
+                        match loose_items(&index, &root, grouping) {
+                            Ok(items) => loose = Some((root.clone(), items.len())),
+                            Err(e) => tracing::warn!("{e}"),
+                        }
                         for (path, e) in &index.unreadable {
                             tracing::warn!("unreadable project file {}: {e}", path.display());
                             problems.push(format!(
@@ -597,6 +633,7 @@ impl App {
                 }
                 app.statuses = statuses;
                 app.listed = projects;
+                app.loose = loose;
                 for p in problems {
                     app.add_notice(p);
                 }
@@ -628,8 +665,7 @@ impl App {
 
     fn show_events(&mut self, listing: RootListing, message: String) {
         let Some(w) = self.window.upgrade() else { return };
-        let RootListing { events, loose_scans } = listing;
-        w.set_loose_scans(loose_scans_warning(loose_scans).into());
+        let RootListing { events, .. } = listing;
         self.folders = events;
         self.show_event_rows();
         w.set_events_message(message.into());
@@ -646,7 +682,7 @@ impl App {
 
     fn show_event_rows(&mut self) {
         let Some(w) = self.window.upgrade() else { return };
-        self.entries = list_entries(&self.folders, &self.listed);
+        self.entries = list_entries(&self.folders, &self.listed, self.loose.as_ref());
         let model: Vec<EventRow> = self
             .entries
             .iter()
@@ -735,6 +771,7 @@ impl App {
                 let found = match &entry.target {
                     Target::Folder(f) => index.find(&f.name),
                     Target::Project(id) => index.find_id(id),
+                    Target::Loose => None,
                 };
                 let mut project = match found {
                     Some((path, p)) => ProjectLink {
@@ -754,6 +791,12 @@ impl App {
                 }
                 let (folder, is_home) = match &entry.target {
                     Target::Folder(f) => (f.clone(), true),
+                    // The scans directly in the scans root, as the home event of the folder "".
+                    Target::Loose => {
+                        let root =
+                            scans_root.clone().ok_or("Choose the scans root in Settings.")?;
+                        (EventFolder { name: String::new(), path: root }, true)
+                    }
                     Target::Project(_) => {
                         let p =
                             current.as_ref().ok_or("This event's project file was not found.")?;
@@ -763,7 +806,12 @@ impl App {
                         (main, false)
                     }
                 };
-                let sources = sources_to_load(&folder, current.as_ref(), scans_root.as_deref());
+                let mut sources = sources_to_load(&folder, current.as_ref(), scans_root.as_deref());
+                let loose = entry.target == Target::Loose;
+                if loose {
+                    // Only those in no event yet.
+                    sources[0].keep = Keep::AllBut(claimed_loose(&index));
+                }
                 let loaded = load_sources(&sources, grouping, |paths| reader.read(paths))?;
                 let saved = current.as_ref().map(|p| p.items.as_slice()).unwrap_or_default();
                 let reconciled = reconcile_loaded(&loaded, is_home, saved);
@@ -784,8 +832,9 @@ impl App {
                     reconciled,
                     project,
                     key: entry.key.clone(),
+                    loose,
                     status_key: entry.status_key.clone(),
-                    name: entry.name.clone(),
+                    name: if loose { LOOSE_NAME.to_string() } else { entry.name.clone() },
                     existed: current.is_some(),
                     index_problem,
                     event: current.as_ref().and_then(|p| p.event.clone()),
@@ -826,6 +875,7 @@ impl App {
             reconciled,
             project,
             key,
+            loose,
             status_key,
             name,
             existed,
@@ -837,8 +887,20 @@ impl App {
             claims,
             vocabulary,
         } = opened;
-        // A new event, or a version 1 project file: from the folder name and the settings.
-        let info = event.unwrap_or_else(|| EventInfo::suggested(&loaded.suggestion));
+        // Other files and folders are listed only for a folder's own event: not for the loose
+        // scans (the scans root's folders are the events) nor for an event made by moving
+        // photos (they belong to the folders its photos come from).
+        let mut loaded = loaded;
+        if loose || !membership.is_home {
+            loaded.ignored.clear();
+        }
+        // A new event, or a version 1 project file: from the folder name and the settings. The
+        // loose scans have only a name: nothing is saved or exported.
+        let info = if loose {
+            EventInfo { name: LOOSE_NAME.into(), ..EventInfo::default() }
+        } else {
+            event.unwrap_or_else(|| EventInfo::suggested(&loaded.suggestion))
+        };
         let dating = dating.unwrap_or_else(|| {
             DatingFields::suggested(&loaded.suggestion, self.settings.default_interval)
         });
@@ -855,8 +917,11 @@ impl App {
                 ));
             }
         }
+        let quiet = std::mem::take(&mut self.quiet_added);
+        let added: Vec<String> =
+            reconciled.added.iter().filter(|a| !quiet.contains(a)).cloned().collect();
         if existed {
-            if let Some(n) = reconciled_notice(&name, &reconciled.added, &reconciled.missing) {
+            if let Some(n) = reconciled_notice(&name, &added, &reconciled.missing) {
                 self.add_notice(n);
             }
             tracing::info!(
@@ -884,9 +949,12 @@ impl App {
                 .collect(),
         ));
         w.set_event_open(true);
-        let folders: Vec<&str> = loaded.sources.iter().map(|s| s.folder.name.as_str()).collect();
+        let folders: Vec<&str> =
+            loaded.sources.iter().map(|s| folder_label(&s.folder.name)).collect();
         w.set_event_folder(
-            if membership.is_home {
+            if loose {
+                "The scans root (loose scans)".to_string()
+            } else if membership.is_home {
                 loaded.folder.name.clone()
             } else {
                 format!("Photos from {}", folders.join(", "))
@@ -894,11 +962,14 @@ impl App {
             .into(),
         );
         w.set_event_problem(loaded.metadata_problem.clone().unwrap_or_default().into());
-        w.set_can_edit(project.can_update);
+        // The loose scans can only be moved out of (Phase 5d).
+        w.set_can_edit(project.can_update && !loose);
         let unsaved = self.pending.has_failed(&key);
         w.set_save_state(
             if unsaved {
                 "Not saved"
+            } else if loose {
+                ""
             } else if existed {
                 "Saved"
             } else {
@@ -914,6 +985,7 @@ impl App {
         view.key = key;
         view.status_key = status_key;
         view.name = name;
+        view.loose = loose;
         view.vocabulary = vocabulary;
         view.export = export;
         view.membership = membership;
@@ -924,7 +996,11 @@ impl App {
         view.set_viewport(0.0, self.grid_size.0, self.grid_size.1);
         view.table.set_viewport(0.0, self.table_view_height);
         w.set_photos_message(
-            if view.len() > 0 {
+            if loose && view.len() > 0 {
+                "Scans directly in the scans root, in no event yet. Select photos and choose Move to… to put them in an event."
+            } else if loose {
+                "All the loose scans are in events now."
+            } else if view.len() > 0 {
                 ""
             } else if all_moved {
                 "All of this folder's photos have been moved to other events."
@@ -1004,9 +1080,11 @@ impl App {
         w.set_export_label(exporting::export_label(record, view.archive(), view.standing).into());
         w.set_can_export(
             view.project.can_update
+                && !view.loose
                 && view.len() > 0
                 && view.standing != Some(rgscan_core::validate::Standing::Exported),
         );
+        w.set_can_move(view.project.can_update && !self.moving && self.export.is_none());
         let selection_has_anchor = view.selection.selected().iter().any(|&p| view.has_anchor(p));
         w.set_selection_has_anchor(selection_has_anchor);
         self.show_checks();
@@ -1239,6 +1317,10 @@ impl App {
 
     fn save_project(&mut self) {
         let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_ref()) else { return };
+        // The loose scans have no project file (Phase 5d).
+        if view.loose {
+            return;
+        }
         let (Some(archive), Some(scans)) =
             (self.settings.archive_root.clone(), self.settings.scans_root.clone())
         else {
@@ -1847,16 +1929,6 @@ impl App {
     }
 }
 
-/// The warning shown at the top of the events list when scans are loose in the scans root, so
-/// they are never silently missed. Empty when there are none.
-fn loose_scans_warning(loose_scans: usize) -> String {
-    match loose_scans {
-        0 => String::new(),
-        1 => "1 scan is in the scans root, not in an event folder.".into(),
-        n => format!("{n} scans are in the scans root, not in an event folder."),
-    }
-}
-
 /// What the status bar counts in an open event.
 struct Counts {
     /// Photos whose files are there (missing ones are counted only as missing).
@@ -1944,7 +2016,7 @@ mod tests {
         let beach = project("beach", None, "2009-06 Beach day");
         let mut empty = project("empty", None, "Emptied");
         empty.items = 0;
-        let entries = list_entries(&folders, &[trip, party, beach, empty]);
+        let entries = list_entries(&folders, &[trip, party, beach, empty], None);
         let rows: Vec<(&str, i32, &str, bool)> = entries
             .iter()
             .map(|e| (e.name.as_str(), e.kind, e.note.as_str(), e.note_warning))
@@ -1963,6 +2035,16 @@ mod tests {
         assert_eq!(entries[1].status_key, "#beach");
         assert_eq!(entries[2].key, PathBuf::from("2009-06 Trip"));
 
+        // Phase 5d: the loose scans first, while any are in no event.
+        let root = (PathBuf::from("Scans"), 2);
+        let with_loose = list_entries(&folders, &[], Some(&root));
+        assert_eq!(with_loose[0].name, "Loose scans (2)");
+        assert_eq!((with_loose[0].target.clone(), with_loose[0].kind), (Target::Loose, 3));
+        assert_eq!(with_loose[0].note, "In the scans root, in no event yet");
+        assert_eq!(with_loose[1].name, "1987 Christmas");
+        let none_left = (PathBuf::from("Scans"), 0);
+        assert_eq!(list_entries(&folders, &[], Some(&none_left)).len(), 3);
+
         assert_eq!(lost_text(&[]), "");
         assert_eq!(
             lost_text(&["a.jpg".into()]),
@@ -1971,15 +2053,6 @@ mod tests {
         assert_eq!(
             lost_text(&["a.jpg".into(), "b.jpg".into()]),
             "2 photos moved out of this folder's event are in no event now: a.jpg, b.jpg."
-        );
-    }
-    #[test]
-    fn loose_scans_warning_reads_well() {
-        assert_eq!(loose_scans_warning(0), "");
-        assert_eq!(loose_scans_warning(1), "1 scan is in the scans root, not in an event folder.");
-        assert_eq!(
-            loose_scans_warning(36),
-            "36 scans are in the scans root, not in an event folder."
         );
     }
 

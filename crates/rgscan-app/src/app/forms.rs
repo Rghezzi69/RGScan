@@ -74,7 +74,7 @@ impl App {
         let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_ref()) else { return };
         let f = w.global::<EventForm>();
         let info = &view.info;
-        f.set_editable(view.project.can_update);
+        f.set_editable(view.project.can_update && !view.loose);
         f.set_name(info.name.as_str().into());
         f.set_description(info.description.as_str().into());
         f.set_keywords(keywords_text(&info.keywords).into());
@@ -141,7 +141,7 @@ impl App {
         let record = &view.arrangement.get(pos).expect("in range").record;
         let dating = view.arrangement.dating();
         f.set_shown(true);
-        f.set_editable(view.project.can_update);
+        f.set_editable(view.project.can_update && !view.loose);
         f.set_anchors_used(dating.precision.uses_anchors());
         f.set_has_anchor(record.anchor.is_some());
         if self.drafts.anchor.is_none() {

@@ -72,7 +72,7 @@ Photo Archive\
 
 - The two roots can be anywhere, including different drives. They are chosen on first run and changed in Settings.
 - The archive root must not be inside the scans root, or the reverse. RGScan refuses this configuration.
-- Only the subfolders of the scans root are events. Scans directly in the scans root belong to no event: the events list shows a warning with how many there are, so they are never silently missed. They are never opened.
+- Only the subfolders of the scans root are events. Scans directly in the scans root belong to no event until moved to one. Since Phase 5d (the maintainer's decision, 2026-12-05) they appear at the top of the events list as **Loose scans (N)**, N being the photo items in no event yet, with "In the scans root, in no event yet" as a warning, so they are never silently missed (this replaces the warning line of Phase 1). The entry opens like a folder, but its photos can only be moved out of it, with Move to… (to a new event or an existing one) or, from another event, Add photos from…; it has no project file, its fields and photos can't be edited, and it is never exported. Photos can't be moved back into it. The entry goes once every loose scan is in an event.
 - Project files and logs live under the archive root, so they travel with the archive.
 - There are no Working Files or Viewing Copies folders. The archive files are already JPEGs that any viewer can open.
 - RGScan never deletes scans after export. Whether to keep `01 Scans` once an event is archived is the user's decision, made outside the app.

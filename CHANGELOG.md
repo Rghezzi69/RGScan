@@ -56,9 +56,24 @@ Moving photos between events, loose scans, renamed folders.
   - **Bring back to this event…** for photos moved out of a folder's event that no event has,
     and a ⚠ "N photos in no event" note on that folder in the events list (the maintainer's
     request, 2026-12-06).
+  - Photos returned by Bring back are no longer announced as "new photos added" (the
+    maintainer's request, 2026-12-06).
+- Milestone 5d, loose scans:
+  - **Loose scans (N)** at the top of the events list: the scans directly in the scans root
+    that are in no event yet. It opens like a folder; its photos can only be moved out (Move
+    to… a new or existing event, or Add photos from… in another event). It has no project
+    file, can't be edited or exported, and goes once every loose scan is in an event.
+  - An event can hold loose scans; they are read and exported from the scans root, with
+    `XMP-dc:Source` the file name. The preview table shows them as `Scans root/<file>`.
+  - An event made by moving photos no longer lists the other files of the folders its photos
+    come from as "ignored".
+  - The sample generator's `--loose` option puts 6 loose scans (one with a back) in the
+    scans root.
 
 ### Changed
 
+- The warning line about loose scans at the top of the events list (Phase 1) is replaced by
+  the Loose scans entry (the maintainer's decision 4a, 2026-12-05).
 - Every exported file also gets `XMP-dc:Source`, the scan's path relative to the scans root
   (for example `2009-06 Queensland Holiday/FastFoto_0001.jpg`), since FastFoto names repeat
   across folders (the maintainer's decision, 2026-12-05). `XMP-xmpMM:PreservedFileName`
@@ -67,10 +82,11 @@ Moving photos between events, loose scans, renamed folders.
 
 ### Docs
 
-- SPECIFICATION §8.3 (a photo in two events), §9 (`XMP-dc:Source`) and §13 (project file
+- SPECIFICATION §4 (loose scans), §8.3 (a photo in two events), §9 (`XMP-dc:Source`) and §13 (project file
   version 4, opening an event from several folders, recovery), §12 (moving photos, Bring
   back, the events list); ROADMAP Phase 5 (the
-  maintainer's decisions) and Phase 6 (a search and filter box for the events list).
+  maintainer's decisions) and Phase 6 (a search and filter box for the events list, shared
+  with the Move dialogs).
 
 ## [0.5.0] - 2026-12-05 (Phase 4)
 

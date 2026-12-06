@@ -1121,8 +1121,6 @@ component EventsPane inherits Rectangle {
     in property <[EventRow]> events;
     in property <int> selected;
     in property <string> message;
-    // Scans loose in the scans root, outside any event folder; empty if there are none.
-    in property <string> loose-scans;
     callback open-event(int);
     callback refresh();
     background: Palette.background;
@@ -1140,24 +1138,6 @@ component EventsPane inherits Rectangle {
             Button {
                 text: "Refresh";
                 clicked => { root.refresh(); }
-            }
-        }
-        if root.loose-scans != "": HorizontalLayout {
-            padding-left: 6px;
-            padding-right: 8px;
-            spacing: 8px;
-            accessible-role: text;
-            accessible-label: "Warning: " + root.loose-scans;
-            VerticalLayout {
-                alignment: start;
-                padding-top: 1px;
-                WarningSign { }
-            }
-            Text {
-                text: root.loose-scans;
-                wrap: word-wrap;
-                horizontal-stretch: 1;
-                color: Colours.warning;
             }
         }
         if root.message != "": Note {
@@ -1943,7 +1923,6 @@ export component MainWindow inherits Window {
     in property <[EventRow]> events;
     in property <int> selected-event: -1;
     in property <string> events-message;
-    in property <string> loose-scans;
 
     // The opened event.
     in property <bool> event-open;
@@ -1970,6 +1949,8 @@ export component MainWindow inherits Window {
     // Export (Phase 4d): "Export…", "Resume export…" or "Finish export…".
     in property <string> export-label: "Export…";
     in property <bool> can-export;
+    // Move to… (Phase 5c): also for the loose scans, which can't otherwise be edited (5d).
+    in property <bool> can-move;
 
     // Moving photos (Phase 5c). lost-text: photos moved out of this folder's event that no
     // event has ("" if none), shown with Bring back.
@@ -2168,7 +2149,6 @@ export component MainWindow inherits Window {
                     events: root.events;
                     selected: root.selected-event;
                     message: root.events-message;
-                    loose-scans: root.loose-scans;
                     open-event(i) => { root.open-event(i); }
                     refresh => { root.refresh-events(); }
                 }
@@ -2259,7 +2239,7 @@ export component MainWindow inherits Window {
                             Rectangle { width: 6px; }
                             Button {
                                 text: "Move to…";
-                                enabled: root.can-edit && root.has-selection;
+                                enabled: root.can-move && root.has-selection;
                                 clicked => { root.command("move-to"); }
                             }
                             Rectangle { width: 6px; }
@@ -2323,7 +2303,7 @@ export component MainWindow inherits Window {
                                     MenuSeparator { }
                                     MenuItem {
                                         title: "Move to…";
-                                        enabled: root.can-edit && root.has-selection;
+                                        enabled: root.can-move && root.has-selection;
                                         activated => { root.command("move-to"); }
                                     }
                                     MenuItem {

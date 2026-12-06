@@ -346,3 +346,96 @@ fn photos_in_no_event_are_listed_and_brought_back() {
     assert!(saved.taken.is_empty());
     assert_eq!(bring_back(&lib.store, &lib.root, &saved, &trip_path).unwrap(), 0);
 }
+
+/// ROADMAP Phase 5d: scans directly in the scans root belong to no event until moved out of
+/// the loose scans; they can't be moved back in, and the scans are never touched.
+#[test]
+fn loose_scans_are_moved_into_events() {
+    let lib = library();
+    for name in
+        ["FastFoto_0101.jpg", "FastFoto_0101_b.jpg", "FastFoto_0102.jpg", "FastFoto_0103.jpg"]
+    {
+        fs::write(lib.root.join(name), name).unwrap();
+    }
+    let scans = snapshot(&lib.root);
+    let loose = |lib: &Library| loose_items(&lib.store.index().unwrap(), &lib.root, true).unwrap();
+    assert_eq!(
+        loose(&lib),
+        [
+            (
+                "FastFoto_0101.jpg".into(),
+                vec!["FastFoto_0101.jpg".into(), "FastFoto_0101_b.jpg".into()]
+            ),
+            ("FastFoto_0102.jpg".into(), vec!["FastFoto_0102.jpg".into()]),
+            ("FastFoto_0103.jpg".into(), vec!["FastFoto_0103.jpg".into()]),
+        ]
+    );
+
+    // Two of them to a new event.
+    let new = Party::New {
+        info: EventInfo { name: "Picnic".into(), ..EventInfo::default() },
+        dating: None,
+    };
+    let req = request(
+        &lib,
+        Party::Other(Target::Loose),
+        new,
+        Some(vec![at("", "FastFoto_0101.jpg"), at("", "FastFoto_0103.jpg")]),
+    );
+    let moved = run_move(&req, counter()).unwrap();
+    assert_eq!(moved.count, 2);
+    let keys: Vec<String> = moved.to.1.items.iter().map(ItemRecord::key).collect();
+    assert_eq!(keys, ["/FastFoto_0101.jpg", "/FastFoto_0103.jpg"]);
+    assert_eq!(moved.to.1.sources[0].folder, "");
+    assert_eq!(on_disk(&lib).len(), 1, "the loose scans have no project file");
+    assert_eq!(loose(&lib).len(), 1);
+    assert_eq!(problems(&lib), []);
+    let all = listed(&lib.store.index().unwrap());
+    assert_eq!(list_note(all.first()), ("Photos from the scans root".into(), false));
+
+    // The rest to an existing folder's event (Add photos from… the loose scans).
+    let (trip, trip_path) = open_trip(&lib);
+    let req = request(
+        &lib,
+        Party::Other(Target::Loose),
+        Party::Open { project: Box::new(trip), path: Some(trip_path) },
+        None,
+    );
+    assert_eq!(run_move(&req, counter()).unwrap().count, 1);
+    assert!(loose(&lib).is_empty());
+    assert_eq!(problems(&lib), []);
+
+    // Nothing can be moved into the loose scans.
+    let back = request(
+        &lib,
+        Party::Other(Target::Project(moved.to.1.id.clone())),
+        Party::Other(Target::Loose),
+        None,
+    );
+    let refused = run_move(&back, counter()).unwrap_err();
+    assert_eq!(refused.message, "Photos can't be moved into the loose scans.");
+    assert_eq!(snapshot(&lib.root), scans, "the scans are never touched");
+}
+
+/// A move out of the loose scans stopped after the receiving event was saved: the photo is in
+/// that event, and recovery only clears the record.
+#[test]
+fn an_interrupted_move_from_the_loose_scans_is_finished() {
+    let lib = library();
+    fs::write(lib.root.join("FastFoto_0101.jpg"), b"x").unwrap();
+    let mut req = request(
+        &lib,
+        Party::Other(Target::Loose),
+        Party::New { info: EventInfo { name: "P".into(), ..EventInfo::default() }, dating: None },
+        None,
+    );
+    req.stop_after = Some(1);
+    assert!(run_move(&req, counter()).unwrap_err().changed);
+    assert!(loose_items(&lib.store.index().unwrap(), &lib.root, true).unwrap().is_empty());
+    recover_moves(&lib.store, &lib.root).unwrap();
+    let projects = on_disk(&lib);
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].moving, None);
+    assert_eq!(projects[0].items.len(), 1);
+    assert_eq!(problems(&lib), []);
+}
