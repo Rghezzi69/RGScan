@@ -1565,7 +1565,7 @@ mod several_folders_tests {
         assert!(blocks_export(&view.checked.issues), "a missing included photo is an error");
 
         // So is the moved-in photo's whole folder: the event still opens.
-        std::fs::rename(root.join(BEACH), root.join("elsewhere")).unwrap();
+        std::fs::remove_dir_all(root.join(BEACH)).unwrap();
         let view = open(root, TRIP, Some(&trip), &[&trip, &beach]);
         assert_eq!(view.len(), 4);
         assert!(view.loaded.sources[1].problem.is_some());
@@ -1638,7 +1638,12 @@ mod several_folders_tests {
         let mut beach = home("beach", BEACH, &["FastFoto_0001.jpg", "FastFoto_0002.jpg"]);
         move_items(&mut beach, &mut trip, &[at(BEACH, "FastFoto_0002.jpg")]).unwrap();
         finish_move(&mut trip);
-        std::fs::rename(root.join(BEACH), root.join("2009-07 BEACH")).unwrap();
+        // Renamed by case (made afresh: RGScan's source checks allow no `fs::rename`).
+        std::fs::remove_dir_all(root.join(BEACH)).unwrap();
+        std::fs::create_dir(root.join("2009-07 BEACH")).unwrap();
+        for name in ["FastFoto_0001.jpg", "FastFoto_0002.jpg"] {
+            std::fs::write(root.join("2009-07 BEACH").join(name), name).unwrap();
+        }
         let view = open(root, "2009-07 BEACH", Some(&beach), &[&trip, &beach]);
         assert_eq!(keys(&view), ["FastFoto_0001.jpg"]);
         assert_eq!(view.issue_counts(), (0, 0), "{:?}", view.checked.issues);
