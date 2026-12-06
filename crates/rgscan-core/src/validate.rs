@@ -113,6 +113,17 @@ pub enum Issue {
     FilesMissing {
         item: usize,
     },
+    /// The photo is also in other events (named): exporting both would archive it twice
+    /// (ROADMAP Phase 5). Blocks export of each of them.
+    AlsoInEvents {
+        item: usize,
+        events: Vec<String>,
+    },
+    /// Warning: photos moved out of this folder's event are in no event now, so they would
+    /// never be archived (their event's project file was removed, for example).
+    InNoEvent {
+        files: Vec<String>,
+    },
 }
 
 impl Issue {
@@ -121,7 +132,8 @@ impl Issue {
             Issue::EventNameShortened { .. }
             | Issue::LongPath { .. }
             | Issue::KeptDateMismatch { .. }
-            | Issue::IptcShortened { .. } => Severity::Warning,
+            | Issue::IptcShortened { .. }
+            | Issue::InNoEvent { .. } => Severity::Warning,
             Issue::Dating { problem, .. } if !problem.is_error() => Severity::Warning,
             _ => Severity::Error,
         }
@@ -137,7 +149,8 @@ impl Issue {
             | Issue::FileExists { item, .. }
             | Issue::LongPath { item, .. }
             | Issue::PathTooLong { item, .. }
-            | Issue::FilesMissing { item } => Some(*item),
+            | Issue::FilesMissing { item }
+            | Issue::AlsoInEvents { item, .. } => Some(*item),
             _ => None,
         }
     }
@@ -217,7 +230,30 @@ impl fmt::Display for Issue {
             Issue::FilesMissing { .. } => f.write_str(
                 "The files of this photo are missing from the scan folder, so it cannot be exported. Exclude it, or bring the files back.",
             ),
+            Issue::AlsoInEvents { events, .. } => write!(
+                f,
+                "This photo is also in {}. A photo can be in only one event: move it out of one of them before exporting.",
+                quoted_list(events)
+            ),
+            Issue::InNoEvent { files } => write!(
+                f,
+                "{} moved out of this folder's event {} in no event now, so {} never be archived: {}.",
+                if files.len() == 1 { "1 photo".to_string() } else { format!("{} photos", files.len()) },
+                if files.len() == 1 { "is" } else { "are" },
+                if files.len() == 1 { "it would" } else { "they would" },
+                files.join(", ")
+            ),
         }
+    }
+}
+
+/// `"A"`, `"A" and "B"`, `"A", "B" and "C"`.
+fn quoted_list(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    match quoted.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
     }
 }
 

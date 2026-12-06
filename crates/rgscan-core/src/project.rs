@@ -139,6 +139,15 @@ impl ItemRecord {
             existing_date: None,
         }
     }
+
+    /// The item's key within its event: its main file name, after its scan folder if that is
+    /// not the event's home folder (`folder/file`). Unique within an event.
+    pub fn key(&self) -> String {
+        match &self.folder {
+            None => self.file.clone(),
+            Some(folder) => format!("{folder}/{}", self.file),
+        }
+    }
 }
 
 /// A photo item anywhere under the scans root: its scan folder and its main file name.
@@ -470,6 +479,74 @@ pub fn reconcile(
     out
 }
 
+/// One scan folder of an event as it is now, for [`reconcile_sources`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderNow {
+    /// The folder, relative to the scans root, as in the project.
+    pub folder: String,
+    /// Its items that may be in the event: for the home folder, all but those moved to other
+    /// events; for another folder, those the event has.
+    pub current: Vec<CurrentItem>,
+    /// The names of all scan files in the folder now.
+    pub present: HashSet<String>,
+    /// Items not in the saved project are added at the end (the home folder only: new scans
+    /// in a folder go to its home event, the maintainer's decision of 2026-12-05).
+    pub adds_new: bool,
+}
+
+/// Matches the saved items of an event against each of its scan folders as they are now
+/// ([`reconcile`] for each folder). The entries keep the saved order; new items go at the
+/// end. `Presence::Present` indexes the folders' current items taken one folder after
+/// another, in the order given. A saved item whose folder is not given is missing. Added and
+/// missing items are named by [`ItemRecord::key`].
+pub fn reconcile_sources(
+    home: Option<&str>,
+    saved: &[ItemRecord],
+    folders: &[FolderNow],
+) -> Reconciled {
+    let folder_of = |r: &ItemRecord| r.folder.as_deref().or(home).map(str::to_string);
+    let mut slots: Vec<Option<Entry>> = vec![None; saved.len()];
+    let mut out = Reconciled::default();
+    let mut added = Vec::new();
+    let mut offset = 0;
+    for f in folders {
+        let mine: Vec<usize> = (0..saved.len())
+            .filter(|&i| folder_of(&saved[i]).as_deref() == Some(f.folder.as_str()))
+            .collect();
+        let subset: Vec<ItemRecord> = mine.iter().map(|&i| saved[i].clone()).collect();
+        let r = reconcile(&subset, &f.current, &f.present);
+        let in_home = home == Some(f.folder.as_str());
+        let name =
+            |file: &str| if in_home { file.to_string() } else { format!("{}/{file}", f.folder) };
+        for (k, mut entry) in r.entries.into_iter().enumerate() {
+            if let Presence::Present(i) = entry.presence {
+                entry.presence = Presence::Present(i + offset);
+            }
+            if k < mine.len() {
+                slots[mine[k]] = Some(entry);
+            } else if f.adds_new {
+                if !in_home {
+                    entry.record.folder = Some(f.folder.clone());
+                }
+                added.push(entry);
+            }
+        }
+        if f.adds_new {
+            out.added.extend(r.added.iter().map(|a| name(a)));
+        }
+        out.missing.extend(r.missing.iter().map(|m| name(m)));
+        offset += f.current.len();
+    }
+    for (slot, record) in slots.into_iter().zip(saved) {
+        out.entries.push(slot.unwrap_or_else(|| {
+            out.missing.push(record.key());
+            Entry { record: record.clone(), presence: Presence::Missing }
+        }));
+    }
+    out.entries.extend(added);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +810,54 @@ mod tests {
         assert_eq!(ProjectFile::from_json(text.as_bytes()).unwrap(), split);
     }
 
+    /// ROADMAP Phase 5b: an event's items from several folders keep the saved order; only the
+    /// home folder adds new items, and a folder that isn't there leaves its items missing.
+    #[test]
+    fn items_of_several_folders_are_matched_in_the_saved_order() {
+        let other = |file: &str| ItemRecord { folder: Some("B".into()), ..rec(file, false, 0) };
+        let saved = [rec("2.jpg", false, 0), other("1.jpg"), rec("1.jpg", true, 0), other("9.jpg")];
+        let home = [item("1.jpg", &[]), item("2.jpg", &[]), item("3.jpg", &[])];
+        let b = [item("1.jpg", &["1_b.jpg"])];
+        let folders = [
+            FolderNow {
+                folder: "A".into(),
+                current: home.to_vec(),
+                present: present(&home),
+                adds_new: true,
+            },
+            FolderNow {
+                folder: "B".into(),
+                current: b.to_vec(),
+                present: present(&b),
+                adds_new: false,
+            },
+        ];
+        let r = reconcile_sources(Some("A"), &saved, &folders);
+        let keys: Vec<(String, Presence)> =
+            r.entries.iter().map(|e| (e.record.key(), e.presence)).collect();
+        assert_eq!(
+            keys,
+            [
+                ("2.jpg".into(), Presence::Present(1)),
+                ("B/1.jpg".into(), Presence::Present(3)),
+                ("1.jpg".into(), Presence::Present(0)),
+                ("B/9.jpg".into(), Presence::Missing),
+                ("3.jpg".into(), Presence::Present(2)),
+            ]
+        );
+        assert!(r.entries[2].record.excluded, "choices kept");
+        assert_eq!((r.added, r.missing), (vec!["3.jpg".to_string()], vec!["B/9.jpg".to_string()]));
+
+        // Folder B not given (not read): its items are missing, nothing else changes.
+        let r = reconcile_sources(Some("A"), &saved, &folders[..1]);
+        assert_eq!(r.entries[1].presence, Presence::Missing);
+        assert_eq!(r.missing, ["B/1.jpg", "B/9.jpg"]);
+        assert_eq!(r.entries.len(), 5);
+
+        // One folder, no moves: the same as `reconcile`.
+        let single = reconcile_sources(Some("A"), &saved[..1], &folders[..1]);
+        assert_eq!(single, reconcile(&saved[..1], &home, &present(&home)));
+    }
     #[test]
     fn project_ids_are_safe_file_names() {
         assert_eq!(

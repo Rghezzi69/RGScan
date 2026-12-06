@@ -26,6 +26,20 @@ Moving photos between events, loose scans, renamed folders.
     and in none, is found.
   - Moves are refused while an event is exported with its archive folder there, has an
     unfinished export, or was made by a newer RGScan.
+- Milestone 5b, events with photos from several folders (no Move buttons yet):
+  - Opening an event reads its home folder without the photos moved to other events, and
+    the folder of each photo moved in, with only those photos, in one ExifTool read. A home
+    event no longer takes back a photo it gave away as a new scan; new scans in a folder go
+    to its home event.
+  - Each photo is shown, checked and exported from its own folder. The preview table and
+    the details panel show the folder of a photo from another folder.
+  - A photo moved in whose file or folder is gone is kept in its place as missing, and the
+    event still opens.
+  - A photo in two events is an error in each ("This photo is also in …") and blocks their
+    export. Photos moved out of a folder's event that no event has are a warning there.
+  - Folder names are compared as the file system compares them: a folder renamed only by
+    changing its letter case keeps its project, and is saved with its new name.
+  - Projects can be found by id, for events made by moving photos (5c).
 
 ### Changed
 
@@ -37,7 +51,8 @@ Moving photos between events, loose scans, renamed folders.
 
 ### Docs
 
-- SPECIFICATION §9 (`XMP-dc:Source`) and §13 (project file version 4); ROADMAP Phase 5 (the
+- SPECIFICATION §8.3 (a photo in two events), §9 (`XMP-dc:Source`) and §13 (project file
+  version 4, opening an event from several folders); ROADMAP Phase 5 (the
   maintainer's decisions) and Phase 6 (a search and filter box for the events list).
 
 ## [0.5.0] - 2026-12-05 (Phase 4)

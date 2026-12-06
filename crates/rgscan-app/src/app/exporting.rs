@@ -473,7 +473,12 @@ impl App {
         let d = view.arrangement.dating();
         let mut job = ExportJob {
             plan: view.current_plan(),
-            scan_folder: view.loaded.folder.path.clone(),
+            scan_folders: view
+                .loaded
+                .sources
+                .iter()
+                .map(|s| (s.folder.name.clone(), s.folder.path.clone()))
+                .collect(),
             archive_root: archive_root.clone(),
             logs_dir: archive_root.join(RGSCAN_DIR).join("logs"),
             guard: self.guard.clone(),

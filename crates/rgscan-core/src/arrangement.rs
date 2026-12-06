@@ -74,9 +74,9 @@ impl Arrangement {
         self.visible.iter().map(|&i| &self.entries[i])
     }
 
-    /// Positions of the visible entries by main file name.
+    /// Positions of the visible entries by [`ItemRecord::key`](crate::project::ItemRecord::key).
     pub fn positions(&self) -> HashMap<String, usize> {
-        self.iter().enumerate().map(|(p, e)| (e.record.file.clone(), p)).collect()
+        self.iter().enumerate().map(|(p, e)| (e.record.key(), p)).collect()
     }
 
     /// All records, hidden ones included, for the project file.

@@ -19,7 +19,7 @@ use rgscan_core::arrangement::{Arrangement, Side};
 use rgscan_core::dating::DatingFields;
 use rgscan_core::event_info::{EventInfo, Vocabulary};
 use rgscan_core::paths::CASE_INSENSITIVE;
-use rgscan_core::project::reconcile;
+use rgscan_core::project::ProjectFile;
 use rgscan_core::selection::Move;
 use rgscan_core::settings::Settings;
 use rgscan_core::validate::ArchiveState;
@@ -33,10 +33,10 @@ use rgscan_files::{AppDirs, OwnAreas, ScansGuard};
 use slint::platform::Key;
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 
-use crate::event_loader::{LoadedEvent, load_event};
+use crate::event_loader::{LoadedEvent, load_sources, sources_to_load};
 use crate::event_view::{
-    ArchiveQuery, EventView, Membership, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED,
-    ROLE_FRONT, Rules, current_items,
+    ArchiveQuery, Claims, EventView, Membership, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED,
+    ROLE_FRONT, Rules, claims_for, reconcile_loaded,
 };
 use crate::exiftool_service::{ExifToolService, Status};
 
@@ -96,6 +96,8 @@ pub struct Opened {
     export: Option<rgscan_core::project::ExportRecord>,
     /// Photos moved in or out, from its project file.
     membership: Membership,
+    /// Photos other events have too, and photos moved out that no event has.
+    claims: Claims,
     /// The keywords and place names of the other events.
     vocabulary: Vocabulary,
     /// The project files could not be listed.
@@ -593,8 +595,9 @@ impl App {
             .latest(&folder.path)
             .map(|(project, path)| (project.clone(), path.cloned()));
         tracing::info!("opening {}", folder.path.display());
+        let scans_root = self.settings.scans_root.clone();
         thread::spawn(move || {
-            let result = load_event(&folder, grouping, |paths| reader.read(paths)).map(|loaded| {
+            let result = (|| {
                 let mut index_problem = None;
                 let index = match store.map(|s| s.index()) {
                     Some(Ok(index)) => index,
@@ -604,42 +607,31 @@ impl App {
                     }
                     None => Default::default(),
                 };
-                let (current, present) = current_items(&loaded);
-                let (mut event, mut dating, mut export) = (None, None, None);
-                let mut membership = Membership::default();
-                let (mut saved, mut project, mut existed) = match index.find(&folder.name) {
-                    Some((path, p)) => (
-                        {
-                            event = p.event.clone();
-                            dating = p.dating.clone();
-                            export = p.export.clone();
-                            membership = Membership::of(p);
-                            p.items.clone()
-                        },
-                        ProjectLink {
-                            path: Some(path.clone()),
-                            id: Some(p.id.clone()),
-                            can_update: p.can_update(),
-                        },
-                        true,
-                    ),
-                    None => {
-                        (Vec::new(), ProjectLink { can_update: true, ..Default::default() }, false)
-                    }
+                // The event's project: changes not saved yet (the folder was away) are newer
+                // than its file.
+                let found = index.find(&folder.name);
+                let mut project = match found {
+                    Some((path, p)) => ProjectLink {
+                        path: Some(path.clone()),
+                        id: Some(p.id.clone()),
+                        can_update: p.can_update(),
+                    },
+                    None => ProjectLink { can_update: true, ..Default::default() },
                 };
+                let mut current = found.map(|(_, p)| p.clone());
                 if let Some((unsaved, path)) = unsaved {
-                    membership = Membership::of(&unsaved);
-                    saved = unsaved.items;
-                    event = unsaved.event;
-                    dating = unsaved.dating;
-                    export = unsaved.export;
                     if project.path.is_none() && path.is_some() {
-                        project.id = Some(unsaved.id);
+                        project.id = Some(unsaved.id.clone());
                         project.path = path;
                     }
-                    existed = true;
+                    current = Some(unsaved);
                 }
-                let reconciled = reconcile(&saved, &current, &present);
+                let sources = sources_to_load(&folder, current.as_ref(), scans_root.as_deref());
+                let loaded = load_sources(&sources, grouping, |paths| reader.read(paths))?;
+                let saved = current.as_ref().map(|p| p.items.as_slice()).unwrap_or_default();
+                let reconciled = reconcile_loaded(&loaded, true, saved);
+                let all: Vec<&ProjectFile> = index.projects.iter().map(|(_, p)| p).collect();
+                let claims = claims_for(&all, current.as_ref(), &folder.name);
                 let this = folder_key(&folder.name);
                 let vocabulary = Vocabulary::gather(
                     index
@@ -648,19 +640,20 @@ impl App {
                         .filter(|(_, p)| p.home.as_deref().map(folder_key) != Some(this.clone()))
                         .filter_map(|(_, p)| p.event.as_ref()),
                 );
-                Opened {
+                Ok(Opened {
                     loaded,
                     reconciled,
                     project,
-                    existed,
+                    existed: current.is_some(),
                     index_problem,
-                    event,
-                    dating,
-                    export,
-                    membership,
+                    event: current.as_ref().and_then(|p| p.event.clone()),
+                    dating: current.as_ref().and_then(|p| p.dating.clone()),
+                    export: current.as_ref().and_then(|p| p.export.clone()),
+                    membership: current.as_ref().map(Membership::of).unwrap_or_default(),
+                    claims,
                     vocabulary,
-                }
-            });
+                })
+            })();
             post(move |app| app.event_loaded(generation, result));
         });
     }
@@ -696,6 +689,7 @@ impl App {
             dating,
             export,
             membership,
+            claims,
             vocabulary,
         } = opened;
         // A new event, or a version 1 project file: from the folder name and the settings.
@@ -708,6 +702,14 @@ impl App {
             self.add_notice(format!(
                 "The project files could not be read ({e}). Changes to {name} may not be saved."
             ));
+        }
+        for source in loaded.sources.iter().skip(1) {
+            if let Some(problem) = &source.problem {
+                self.add_notice(format!(
+                    "The folder {} could not be read ({problem}), so the photos {name} has from it are shown as missing.",
+                    source.folder.name
+                ));
+            }
         }
         if existed {
             if let Some(n) = reconciled_notice(&name, &reconciled.added, &reconciled.missing) {
@@ -758,6 +760,7 @@ impl App {
         view.vocabulary = vocabulary;
         view.export = export;
         view.membership = membership;
+        view.claims = claims;
         view.recalculate();
         // The grid reports its size only when it changes, so a newly opened event starts
         // from the size it has now (at the top, where it is scrolled to below).

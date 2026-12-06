@@ -3,12 +3,11 @@
 
 use super::*;
 use crate::event_loader::load_event;
-use crate::event_view::{EventView, ProjectLink, Rules, current_items};
+use crate::event_view::{EventView, ProjectLink, Rules, reconcile_loaded};
 use rgscan_core::dates::{noon, parse_date};
 use rgscan_core::dating::DatingFields;
 use rgscan_core::event_info::EventInfo;
 use rgscan_core::plan::ExportOptions;
-use rgscan_core::project::reconcile;
 use rgscan_files::scan::EventFolder;
 use rgscan_metadata::{bundled_dirs, locate, read_metadata};
 use std::fs;
@@ -88,8 +87,7 @@ pub(crate) fn job_for_folder(
     let loaded =
         load_event(&folder, true, |paths| read_metadata(tool, &paths).map_err(|e| e.to_string()))
             .unwrap();
-    let (current, present) = current_items(&loaded);
-    let reconciled = reconcile(&[], &current, &present);
+    let reconciled = reconcile_loaded(&loaded, true, &[]);
     let info = EventInfo {
         name: name.into(),
         description: "Grandma's trip; \"the big one\"\nSecond line".into(),
@@ -108,6 +106,16 @@ pub(crate) fn job_for_folder(
     let rules = Rules::from_settings(&settings);
     let link = ProjectLink { can_update: true, ..ProjectLink::default() };
     let view = EventView::new(loaded, reconciled, link, info, dating, rules, 1);
+    job_from_view(&view, scans_root, archive, tool)
+}
+
+/// The job for an opened event, as the window makes it.
+pub(crate) fn job_from_view(
+    view: &EventView,
+    scans_root: &Path,
+    archive: &Path,
+    tool: &mut ExifTool,
+) -> ExportJob {
     assert_eq!(view.issue_counts().0, 0, "{:?}", view.checked.issues);
     let options = ExportOptions {
         default_time: noon(),
@@ -118,7 +126,12 @@ pub(crate) fn job_for_folder(
     };
     ExportJob {
         plan: view.export_plan(&options),
-        scan_folder: scan_folder.to_path_buf(),
+        scan_folders: view
+            .loaded
+            .sources
+            .iter()
+            .map(|s| (s.folder.name.clone(), s.folder.path.clone()))
+            .collect(),
         archive_root: archive.to_path_buf(),
         logs_dir: archive.join("_RGScan").join("logs"),
         guard: ScansGuard::new(Some(scans_root.to_path_buf())),
@@ -156,6 +169,119 @@ fn names_in(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// ROADMAP Phase 5b: an event with photos from two scan folders, with the same file names in
+/// both, exports each file from its own folder, with the real ExifTool, and the scans are
+/// byte for byte unchanged.
+#[test]
+fn an_event_from_two_folders_is_exported() {
+    use crate::event_loader::{load_sources, sources_to_load};
+    use crate::event_view::Membership;
+    use rgscan_core::membership::{finish_move, move_items};
+    use rgscan_core::project::{ItemRecord, ItemRef, ProjectFile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let scans_root = dir.path().join("01 Scans");
+    let archive = dir.path().join("02 Archive");
+    fs::create_dir_all(&archive).unwrap();
+    const TRIP: &str = "2009-06 Trip";
+    const BEACH: &str = "2009-07 Beach";
+    for (folder, shade) in [(TRIP, 0u8), (BEACH, 120)] {
+        fs::create_dir_all(scans_root.join(folder)).unwrap();
+        for n in 1..=2u8 {
+            let img = image::RgbImage::from_fn(24, 16, |x, y| {
+                image::Rgb([shade + n * 40, x as u8 * 9, y as u8 * 13])
+            });
+            img.save(scans_root.join(folder).join(format!("FastFoto_000{n}.jpg"))).unwrap();
+        }
+    }
+    let project = |id: &str, folder: &str| {
+        let mut p = ProjectFile::for_folder(id, folder);
+        p.items = vec![ItemRecord::new("FastFoto_0001.jpg"), ItemRecord::new("FastFoto_0002.jpg")];
+        p
+    };
+    let (mut trip, mut beach) = (project("trip", TRIP), project("beach", BEACH));
+    let moved = ItemRef { folder: BEACH.into(), file: "FastFoto_0001.jpg".into() };
+    move_items(&mut beach, &mut trip, &[moved]).unwrap();
+    finish_move(&mut trip);
+
+    let mut tool = start_tool();
+    let open = |p: &ProjectFile, folder: &str, tool: &mut ExifTool| {
+        let event = EventFolder { name: folder.into(), path: scans_root.join(folder) };
+        let sources = sources_to_load(&event, Some(p), Some(&scans_root));
+        let loaded = load_sources(&sources, true, |paths| {
+            read_metadata(tool, &paths).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let reconciled = reconcile_loaded(&loaded, true, &p.items);
+        let info = EventInfo { name: folder[8..].into(), ..EventInfo::default() };
+        let dating = DatingFields {
+            precision: rgscan_core::dates::Precision::Month,
+            start: Some(parse_date(&folder[..7]).unwrap()),
+            ..DatingFields::default()
+        };
+        let settings = rgscan_core::settings::Settings {
+            archive_root: Some(archive.clone()),
+            ..Default::default()
+        };
+        let link = ProjectLink { can_update: true, ..ProjectLink::default() };
+        let rules = Rules::from_settings(&settings);
+        let mut view = EventView::new(loaded, reconciled, link, info, dating, rules, 1);
+        view.membership = Membership::of(p);
+        view.recalculate();
+        view
+    };
+    let before = snapshot(&scans_root);
+
+    let view = open(&trip, TRIP, &mut tool);
+    let job = job_from_view(&view, &scans_root, &archive, &mut tool);
+    let (outcome, _, _) = run_job(&job, &mut tool);
+    let Outcome::Finished { folder, files, log, .. } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(files, 3);
+    assert_eq!(
+        names_in(&folder),
+        ["2009-06 Trip 0001.jpg", "2009-06 Trip 0002.jpg", "2009-06 Trip 0003.jpg"]
+    );
+    // Each file from its own folder: the log names it, and its contents match that scan.
+    let lines = read_log(&log).unwrap();
+    let written: Vec<&FileRecord> = lines
+        .iter()
+        .filter_map(|l| if let LogRecord::File(f) = l { Some(&**f) } else { None })
+        .collect();
+    let expected =
+        [(TRIP, "FastFoto_0001.jpg"), (TRIP, "FastFoto_0002.jpg"), (BEACH, "FastFoto_0001.jpg")];
+    for (record, (from, name)) in written.iter().zip(expected) {
+        let scan = scans_root.join(from).join(name);
+        assert_eq!(record.source_path, scan.display().to_string());
+        assert_eq!(record.source_sha256, sha256_file(&scan).unwrap(), "{from}/{name}");
+        let tag = format!("XMP-dc:Source={from}/{name}");
+        assert!(record.tags_written.contains(&tag), "{tag} in {:?}", record.tags_written);
+    }
+    assert_ne!(written[0].image_data_hash, written[2].image_data_hash, "two different scans");
+
+    // The beach exports what it has left: its second photo only.
+    let view = open(&beach, BEACH, &mut tool);
+    let job = job_from_view(&view, &scans_root, &archive, &mut tool);
+    let (outcome, _, _) = run_job(&job, &mut tool);
+    let Outcome::Finished { folder, log, .. } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(names_in(&folder), ["2009-07 Beach 0001.jpg"]);
+    let lines = read_log(&log).unwrap();
+    let only = lines.iter().find_map(|l| if let LogRecord::File(f) = l { Some(f) } else { None });
+    assert_eq!(
+        only.unwrap().source_path,
+        scans_root.join(BEACH).join("FastFoto_0002.jpg").display().to_string()
+    );
+
+    assert_eq!(snapshot(&scans_root), before, "the scans are byte for byte as they were");
+    // A file whose folder isn't one of the job's is refused before anything is written.
+    let mut stray = job.clone();
+    stray.scan_folders.clear();
+    fs::remove_dir_all(&folder).unwrap();
+    let (outcome, _, _) = run_job(&stray, &mut tool);
+    let refused = matches!(&outcome, Outcome::Failed { reason, .. } if reason.contains("not one of the event's scan folders"));
+    assert!(refused, "{outcome:?}");
+    tool.close();
 }
 
 const INCOMPLETE: &str = "2003-01 Été à Nouméa.rgscan-incomplete";

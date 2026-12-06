@@ -216,7 +216,7 @@ Before export can be approved, the validator checks for:
 
 - duplicate destination names within the event
 - destination files or folders that already exist
-- the same source file in more than one event (Phase 5)
+- the same photo in more than one event (Phase 5): "This photo is also in "Christmas 1987". A photo can be in only one event: move it out of one of them before exporting." It is an error in each of the events and blocks their export. Folder names are compared as the file system compares them, so a folder renamed only by changing its letter case on Windows is the same folder.
 - an archive root or archive event folder that cannot be read (a drive missing, access denied, …): "Archive folder can't be read: <reason>" (the maintainer's decision, 2026-12-03)
 - an included photo whose files are missing from the scan folder (it keeps its place, but cannot be exported until it is excluded or its files are back)
 
@@ -396,6 +396,8 @@ A right-click on a photo that is not selected selects only that photo, then show
     - the home-folder items moved to other events (`taken`);
     - a move still being saved (`moving`).
   - Every photo item belongs to exactly one event. A folder's items belong to its home event unless they've been moved to another. Scans directly in the scans root belong to no event until moved to one. A scan in two events is an error in both.
+  - Opening an event reads its home folder, leaving out the photos moved to other events, and the folder of each photo moved in, with only those photos. Each file is shown, checked and exported from its own folder. New scans in a folder go to its home event. A photo moved in whose file or folder is gone is kept, in its place, as missing.
+  - Photos moved out of a folder's event that no event has (their event's project file was removed, for example) are a warning in the home event: "2 photos moved out of this folder's event are in no event now, so they would never be archived: …"
   - A move saves the receiving event first (with its `moving` record), then the giving one, then clears the record. If RGScan stops in between, the move is finished at the next start.
   - A version 1 to 3 file is read as the home event of its folder. A version 4 file of a home event also keeps the home folder where RGScan 0.5.0 reads it, so 0.5.0 sees a project made by a newer version and leaves it alone.
   - Undo and redo cover the order, exclusions, rotations, anchors, existing-date decisions, precision, start date and time, and interval; each committed change is one step. The text fields (name, description, keywords, place) rely on their text boxes' own undo (the maintainer's decision, 2026-12-02).

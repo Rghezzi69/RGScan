@@ -14,17 +14,21 @@ use rgscan_core::arrangement::Arrangement;
 use rgscan_core::dates::{PartialDate, Precision};
 use rgscan_core::dating::{DatingFields, ExistingDateDecision};
 use rgscan_core::event_info::{EventInfo, Vocabulary};
+use rgscan_core::grouping::natural_cmp;
+use rgscan_core::membership::{Claimant, MembershipProblem, check, folder_key};
 use rgscan_core::model::PhotoItem;
 use rgscan_core::naming::{FrontVersions, NamingItem, Template, TemplateError};
+use rgscan_core::paths::CASE_INSENSITIVE;
 use rgscan_core::plan::{ExportOptions, ExportPlan, PlanPhoto, build_plan};
 use rgscan_core::preview::{EventInput, EventPreview, PhotoInput, preview};
 use rgscan_core::project::{
-    CurrentItem, ExportRecord, FingerprintEntry, Moving, PROJECT_SCHEMA_VERSION, Presence,
-    ProjectFile, Reconciled, Rotation, SourceFolder,
+    CurrentItem, ExportRecord, FolderNow, ItemRecord, ItemRef, Moving, PROJECT_SCHEMA_VERSION,
+    Presence, ProjectFile, Reconciled, Rotation, SourceFolder, reconcile_sources,
 };
+use rgscan_core::scan_metadata::ScanMetadata;
 use rgscan_core::selection::Selection;
 use rgscan_core::validate::{
-    ArchiveState, PreviousExport, Severity, Standing, apply_previous_export,
+    ArchiveState, Issue, PreviousExport, Severity, Standing, apply_previous_export,
 };
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
@@ -154,6 +158,8 @@ pub struct EventView {
     pub export: Option<ExportRecord>,
     /// Photos moved in or out, from its project file (kept and saved back).
     pub membership: Membership,
+    /// Photos other events have too, and photos moved out that no event has.
+    pub claims: Claims,
     /// Where the event stands if its last export is complete (SPECIFICATION §10.3).
     pub standing: Option<Standing>,
     pub selection: Selection,
@@ -170,19 +176,31 @@ pub struct EventView {
     previews: Vec<(PreviewKey, Option<Image>, String)>,
 }
 
-/// What a project file records about photos moved into or out of the event (ROADMAP Phase
-/// 5), kept as it was loaded and saved back unchanged until moves are made in the window.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What a project file records about the event's scan folders and the photos moved into or
+/// out of it (ROADMAP Phase 5), kept as it was loaded and saved back unchanged until moves
+/// are made in the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Membership {
+    /// The event is its main folder's home event (always so until events made by moving
+    /// photos can be opened).
+    pub is_home: bool,
     pub taken: Vec<String>,
     pub moving: Option<Moving>,
     /// The source folders other than the home folder.
     pub other_sources: Vec<SourceFolder>,
 }
 
+impl Default for Membership {
+    /// A scan folder's own event, before anything has been moved.
+    fn default() -> Self {
+        Self { is_home: true, taken: Vec::new(), moving: None, other_sources: Vec::new() }
+    }
+}
+
 impl Membership {
     pub fn of(project: &ProjectFile) -> Self {
         Self {
+            is_home: project.home.is_some(),
             taken: project.taken.clone(),
             moving: project.moving.clone(),
             other_sources: project
@@ -195,6 +213,16 @@ impl Membership {
     }
 }
 
+/// Photos of the event that other events have too, and photos moved out of it that no event
+/// has (ROADMAP Phase 5), found from all the project files when the event was opened.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Claims {
+    /// By [`ItemRecord::key`]: the names of the other events that have the photo.
+    pub also_in: HashMap<String, Vec<String>>,
+    /// Main file names of photos moved out of this folder's event that no event has.
+    pub in_no_event: Vec<String>,
+}
+
 /// What to read in the archive for an event: the archive root, the folder the event would be
 /// exported to, and the folder of its last complete export, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,18 +232,91 @@ pub struct ArchiveQuery {
     pub previous: Option<String>,
 }
 
-/// The current items of a loaded event, for [`rgscan_core::project::reconcile`].
-pub fn current_items(loaded: &LoadedEvent) -> (Vec<CurrentItem>, HashSet<String>) {
-    let items: Vec<CurrentItem> = loaded
-        .items
-        .iter()
-        .map(|i| CurrentItem {
-            key: i.main_file().name.clone(),
-            files: i.files().map(|(_, f)| f.name.clone()).collect(),
+/// The event's name for messages: its name, else its home folder, else its project id.
+pub fn event_label(p: &ProjectFile) -> String {
+    p.event
+        .as_ref()
+        .map(|e| e.name.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .or_else(|| p.home.clone())
+        .unwrap_or_else(|| p.id.clone())
+}
+
+/// What the membership check finds about one event (ROADMAP Phase 5): `others` are all the
+/// readable project files, `this` the event's own project (as it will be saved) if it has one,
+/// and `folder` its home folder.
+pub fn claims_for(others: &[&ProjectFile], this: Option<&ProjectFile>, folder: &str) -> Claims {
+    let fold = |f: &str| folder_key(f, CASE_INSENSITIVE);
+    let mut all: Vec<&ProjectFile> =
+        others.iter().copied().filter(|p| this.is_none_or(|t| t.id != p.id)).collect();
+    all.extend(this);
+    let home = this.map_or(Some(folder), |t| t.home.as_deref());
+    let is_me = |c: &Claimant| match (c, this) {
+        (Claimant::Project(id), Some(t)) => *id == t.id,
+        (Claimant::FolderEvent(f), None) => fold(f) == fold(folder),
+        _ => false,
+    };
+    let name_of = |c: &Claimant| match c {
+        Claimant::Project(id) => {
+            all.iter().find(|p| p.id == *id).map_or_else(|| id.clone(), |p| event_label(p))
+        }
+        Claimant::FolderEvent(f) => f.clone(),
+    };
+    let key_of = |item: &ItemRef| {
+        if home.is_some_and(|h| fold(h) == fold(&item.folder)) {
+            return item.file.clone();
+        }
+        this.and_then(|t| {
+            t.items.iter().find(|r| {
+                let r = t.item_ref(r);
+                r.file == item.file && fold(&r.folder) == fold(&item.folder)
+            })
         })
-        .collect();
-    let present = items.iter().flat_map(|i| i.files.iter().cloned()).collect();
-    (items, present)
+        .map_or_else(|| format!("{}/{}", item.folder, item.file), ItemRecord::key)
+    };
+    let mut claims = Claims::default();
+    for problem in check(&all) {
+        match problem {
+            MembershipProblem::InSeveralEvents { item, events } if events.iter().any(is_me) => {
+                let names = events.iter().filter(|c| !is_me(c)).map(name_of).collect();
+                claims.also_in.insert(key_of(&item), names);
+            }
+            MembershipProblem::InNoEvent { item, home } if this.is_some_and(|t| t.id == home) => {
+                claims.in_no_event.push(item.file);
+            }
+            _ => {}
+        }
+    }
+    claims.in_no_event.sort_by(|a, b| natural_cmp(a, b));
+    claims
+}
+
+/// The folders of a loaded event as they are now, for [`reconcile_sources`]. `home`: the
+/// event's home folder, if it has one; new scans there are added to the event.
+pub fn folders_now(loaded: &LoadedEvent, home: Option<&str>) -> Vec<FolderNow> {
+    loaded
+        .sources
+        .iter()
+        .map(|s| FolderNow {
+            folder: s.folder.name.clone(),
+            current: loaded.items[s.items.clone()]
+                .iter()
+                .map(|i| CurrentItem {
+                    key: i.main_file().name.clone(),
+                    files: i.files().map(|(_, f)| f.name.clone()).collect(),
+                })
+                .collect(),
+            present: s.present.clone(),
+            adds_new: home == Some(s.folder.name.as_str()),
+        })
+        .collect()
+}
+
+/// Matches an event's saved items against its folders as loaded. `home`: whether the main
+/// folder is the event's home folder.
+pub fn reconcile_loaded(loaded: &LoadedEvent, is_home: bool, saved: &[ItemRecord]) -> Reconciled {
+    let home = is_home.then_some(loaded.folder.name.as_str());
+    reconcile_sources(home, saved, &folders_now(loaded, home))
 }
 
 /// Columns that fit in a grid this wide.
@@ -248,6 +349,7 @@ impl EventView {
             export: None,
             standing: None,
             membership: Membership::default(),
+            claims: Claims::default(),
             selection: Selection::default(),
             project,
             generation,
@@ -276,7 +378,7 @@ impl EventView {
     /// The date part of the capture date already in the photo at `pos`, if any.
     pub fn existing_date(&self, pos: usize) -> Option<PartialDate> {
         let item = self.item(pos)?;
-        Some(self.loaded.metadata_of(&item.main_file().name)?.existing_date()?.value.date)
+        Some(self.metadata(pos, &item.main_file().name)?.existing_date()?.value.date)
     }
 
     /// Works out the numbers, dates, names and issues again. Call after any change.
@@ -319,6 +421,15 @@ impl EventView {
         let known = self.archive_for.as_ref() == Some(&read_for);
         if self.archive != ArchiveState::default() && !known {
             checked = run(&ArchiveState::default());
+        }
+        for pos in 0..self.len() {
+            let key = self.key(pos).unwrap_or_default();
+            if let Some(events) = self.claims.also_in.get(&key) {
+                checked.issues.push(Issue::AlsoInEvents { item: pos, events: events.clone() });
+            }
+        }
+        if !self.claims.in_no_event.is_empty() {
+            checked.issues.push(Issue::InNoEvent { files: self.claims.in_no_event.clone() });
         }
         self.checked = checked;
         self.standing = None;
@@ -370,7 +481,8 @@ impl EventView {
     /// warnings found when the photos were grouped (a back with no front, …).
     pub fn issue_counts(&self) -> (usize, usize) {
         let (errors, warnings) = self.checked.counts();
-        let grouping: usize = self.loaded.items.iter().map(|i| i.warnings.len()).sum();
+        let grouping: usize =
+            (0..self.len()).filter_map(|p| self.item(p)).map(|i| i.warnings.len()).sum();
         (errors, warnings + grouping)
     }
 
@@ -393,7 +505,7 @@ impl EventView {
         for pos in 0..self.len() {
             let label = match self.checked.dating.items.get(pos).and_then(|i| i.seq) {
                 Some(seq) => format!("No. {seq:04}"),
-                None => self.key(pos).unwrap_or_default().to_string(),
+                None => self.key(pos).unwrap_or_default(),
             };
             for issue in self.checked.issues_of(pos) {
                 push(issue.severity() == Severity::Error, format!("{label}: {issue}"));
@@ -416,9 +528,12 @@ impl EventView {
             .map(|pos| {
                 let entry = self.arrangement.get(pos).expect("in range");
                 let item = self.item(pos);
+                // Files of another folder than the main one are shown with their folder.
+                let folder = entry.record.folder.as_ref().map(|f| format!("{f}/"));
+                let folder = folder.unwrap_or_default();
                 let sources: Vec<String> = match item {
-                    Some(i) => i.files().map(|(_, f)| f.name.clone()).collect(),
-                    None => vec![format!("{} (missing)", entry.record.file)],
+                    Some(i) => i.files().map(|(_, f)| format!("{folder}{}", f.name)).collect(),
+                    None => vec![format!("{} (missing)", entry.record.key())],
                 };
                 let decision = self.checked.decisions.get(pos).copied().flatten();
                 let existing_date = self.existing_date(pos);
@@ -496,22 +611,24 @@ impl EventView {
 
     /// The export plan for the event as it is now (SPECIFICATION §10.1 step 2).
     pub fn export_plan(&self, options: &ExportOptions) -> ExportPlan {
-        let orientation = |file: &Option<rgscan_core::model::ScanFile>| {
-            file.as_ref().and_then(|f| self.loaded.metadata_of(&f.name)).and_then(|m| m.orientation)
-        };
         let photos: Vec<PlanPhoto> = (0..self.len())
             .map(|pos| {
                 let record = &self.arrangement.get(pos).expect("in range").record;
                 let item = self.item(pos);
+                let orientation = |file: &Option<rgscan_core::model::ScanFile>| {
+                    file.as_ref()
+                        .and_then(|f| self.metadata(pos, &f.name))
+                        .and_then(|m| m.orientation)
+                };
                 PlanPhoto {
-                    source_folder: self.loaded.folder.name.clone(),
+                    source_folder: self.folder_of(pos),
                     rotation: record.rotate,
                     back_rotation: record.rotate_back,
                     front_orientation: item.and_then(|i| orientation(&i.front)),
                     enhanced_orientation: item.and_then(|i| orientation(&i.enhanced)),
                     back_orientation: item.and_then(|i| orientation(&i.back)),
                     existing: item
-                        .and_then(|i| self.loaded.metadata_of(&i.main_file().name))
+                        .and_then(|i| self.metadata(pos, &i.main_file().name))
                         .and_then(|m| m.existing_date())
                         .map(|e| e.value),
                 }
@@ -531,14 +648,42 @@ impl EventView {
 
     /// The photo item shown at `pos`, if its files are there.
     pub fn item(&self, pos: usize) -> Option<&PhotoItem> {
+        self.loaded.items.get(self.item_index(pos)?)
+    }
+
+    /// The index in [`LoadedEvent::items`] of the photo item at `pos`, if its files are there.
+    fn item_index(&self, pos: usize) -> Option<usize> {
         match self.arrangement.get(pos)?.presence {
-            Presence::Present(i) => self.loaded.items.get(i),
+            Presence::Present(i) => Some(i),
             _ => None,
         }
     }
 
-    pub fn key(&self, pos: usize) -> Option<&str> {
-        self.arrangement.get(pos).map(|e| e.record.file.as_str())
+    /// The metadata of the file `name` of the photo item at `pos`.
+    fn metadata(&self, pos: usize, name: &str) -> Option<&ScanMetadata> {
+        self.loaded.metadata_of(self.item_index(pos)?, name)
+    }
+
+    /// The full path of the file `name` of the photo item at `pos`.
+    fn path_of(&self, pos: usize, name: &str) -> Option<PathBuf> {
+        Some(self.loaded.path_of(self.item_index(pos)?, name))
+    }
+
+    /// The scan folder of the photo at `pos`, relative to the scans root.
+    pub fn folder_of(&self, pos: usize) -> String {
+        match self.item_index(pos) {
+            Some(i) => self.loaded.source_of(i).folder.name.clone(),
+            None => self
+                .arrangement
+                .get(pos)
+                .and_then(|e| e.record.folder.clone())
+                .unwrap_or_else(|| self.loaded.folder.name.clone()),
+        }
+    }
+
+    /// The photo's key: its main file name, after its folder if that is not the main folder.
+    pub fn key(&self, pos: usize) -> Option<String> {
+        self.arrangement.get(pos).map(|e| e.record.key())
     }
 
     /// Call after the arrangement changed order: positions are looked up by key.
@@ -552,22 +697,33 @@ impl EventView {
 
     /// The project file to save now.
     pub fn project_file(&self) -> ProjectFile {
-        let mut fingerprint: Vec<FingerprintEntry> = self
+        // Each folder read with its files now; one that could not be read, or was not read,
+        // as it was saved.
+        let fold = |f: &str| folder_key(f, CASE_INSENSITIVE);
+        let old =
+            |f: &str| self.membership.other_sources.iter().find(|s| fold(&s.folder) == fold(f));
+        let mut sources: Vec<SourceFolder> = self
             .loaded
-            .items
+            .sources
             .iter()
-            .flat_map(|i| {
-                i.files().map(|(_, f)| FingerprintEntry { name: f.name.clone(), size: f.size })
+            .map(|s| SourceFolder {
+                folder: s.folder.name.clone(),
+                fingerprint: match (&s.problem, old(&s.folder.name)) {
+                    (Some(_), Some(saved)) => saved.fingerprint.clone(),
+                    _ => s.fingerprint.clone(),
+                },
             })
             .collect();
-        fingerprint.sort_by(|a, b| a.name.cmp(&b.name));
-        let folder = self.loaded.folder.name.clone();
-        let mut sources = vec![SourceFolder { folder: folder.clone(), fingerprint }];
-        sources.extend(self.membership.other_sources.iter().cloned());
+        for s in &self.membership.other_sources {
+            if !sources.iter().any(|l| fold(&l.folder) == fold(&s.folder)) {
+                sources.push(s.clone());
+            }
+        }
         ProjectFile {
             schema_version: PROJECT_SCHEMA_VERSION,
             id: self.project.id.clone().unwrap_or_default(),
-            home: Some(folder),
+            // The folder's name now, in case only its letter case changed.
+            home: self.membership.is_home.then(|| self.loaded.folder.name.clone()),
             sources,
             items: self.arrangement.records(),
             taken: self.membership.taken.clone(),
@@ -635,14 +791,14 @@ impl EventView {
             .filter_map(|pos| {
                 let item = self.item(pos)?;
                 let key = self.key(pos)?;
-                if self.failed.contains(key) || self.thumbs.get(key).is_some_and(|t| t.sharp) {
+                if self.failed.contains(&key) || self.thumbs.get(&key).is_some_and(|t| t.sharp) {
                     return None;
                 }
                 let name = &item.main_file().name;
                 Some(ThumbJob {
-                    key: key.to_string(),
-                    path: self.loaded.folder.path.join(name),
-                    orientation: self.loaded.metadata_of(name).and_then(|m| m.orientation),
+                    key,
+                    path: self.path_of(pos, name)?,
+                    orientation: self.metadata(pos, name).and_then(|m| m.orientation),
                 })
             })
             .collect()
@@ -685,8 +841,9 @@ impl EventView {
             let back = item.is_some_and(|i| i.back.is_some() && i.front.is_some());
             let warning = item.is_some_and(|i| !i.warnings.is_empty())
                 || self.checked.issues_of(pos).next().is_some();
-            let failed = self.failed.contains(&record.file);
-            let thumb = self.thumbs.get_mut(&record.file);
+            let key = record.key();
+            let failed = self.failed.contains(&key);
+            let thumb = self.thumbs.get_mut(&key);
             let (thumb, has_thumb, blurry) = match thumb {
                 Some(t) => (t.image(record.rotate), true, !t.sharp),
                 None => (Image::default(), false, false),
@@ -795,7 +952,7 @@ impl EventView {
                 "",
                 format!(
                     "{} is missing from the folder. The photo keeps its place and settings, and comes back when the file reappears.",
-                    entry.record.file
+                    entry.record.key()
                 ),
                 true,
             ));
@@ -808,7 +965,10 @@ impl EventView {
                     rows.push(row(label, f.name.clone(), false));
                 }
             }
-            let main = self.loaded.metadata_of(&item.main_file().name);
+            if self.loaded.sources.len() > 1 {
+                rows.push(row("Scan folder", self.folder_of(pos), false));
+            }
+            let main = self.metadata(pos, &item.main_file().name);
             let date = main.and_then(|m| m.existing_date());
             rows.push(row(
                 "Existing date",
@@ -881,10 +1041,10 @@ impl EventView {
             _ => item.back.as_ref(),
         }?;
         Some(PreviewJob {
-            key: entry.record.file.clone(),
+            key: entry.record.key(),
             role,
-            path: self.loaded.folder.path.join(&file.name),
-            orientation: self.loaded.metadata_of(&file.name).and_then(|m| m.orientation),
+            path: self.path_of(pos, &file.name)?,
+            orientation: self.metadata(pos, &file.name).and_then(|m| m.orientation),
             rotation: if role == ROLE_BACK {
                 entry.record.rotate_back
             } else {
@@ -992,15 +1152,13 @@ mod tests {
     #[test]
     fn the_event_fields_and_date_settings_are_saved_back() {
         use rgscan_core::dates::{Precision, parse_date};
-        use rgscan_core::project::reconcile;
         use rgscan_files::scan::EventFolder;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.jpg"), b"x").unwrap();
         let folder = EventFolder { name: "2009-06 Trip".into(), path: dir.path().to_path_buf() };
         let loaded =
             crate::event_loader::load_event(&folder, true, |_| Err("no ExifTool".into())).unwrap();
-        let (current, present) = current_items(&loaded);
-        let reconciled = reconcile(&[], &current, &present);
+        let reconciled = reconcile_loaded(&loaded, true, &[]);
         let info = EventInfo { name: "Trip up north".into(), ..EventInfo::default() };
         let mut dating = DatingFields::suggested(&loaded.suggestion, Default::default());
         assert_eq!(dating.precision, Precision::Month);
@@ -1044,7 +1202,6 @@ mod tests {
     fn the_preview_table_shows_every_precision() {
         use crate::preview_table::Status;
         use rgscan_core::dates::{parse_date, parse_time};
-        use rgscan_core::project::reconcile;
         use rgscan_files::scan::EventFolder;
         let dir = tempfile::tempdir().unwrap();
         for name in ["FastFoto_0001.jpg", "FastFoto_0001_b.jpg", "FastFoto_0002.jpg"] {
@@ -1053,8 +1210,7 @@ mod tests {
         let folder = EventFolder { name: "2009-06 Trip".into(), path: dir.path().to_path_buf() };
         let loaded =
             crate::event_loader::load_event(&folder, true, |_| Err("no ExifTool".into())).unwrap();
-        let (current, present) = current_items(&loaded);
-        let reconciled = reconcile(&[], &current, &present);
+        let reconciled = reconcile_loaded(&loaded, true, &[]);
         let info = EventInfo { name: "Trip".into(), ..EventInfo::default() };
         let link = ProjectLink { can_update: true, ..ProjectLink::default() };
         let rules = Rules::from_settings(&rgscan_core::settings::Settings::default());
@@ -1145,7 +1301,6 @@ mod tests {
 mod exported_tests {
     use super::*;
     use rgscan_core::dates::parse_date;
-    use rgscan_core::project::reconcile;
     use rgscan_core::validate::Issue;
     use rgscan_files::archive::read_archive_folder;
     use rgscan_files::scan::EventFolder;
@@ -1170,8 +1325,7 @@ mod exported_tests {
         let folder = EventFolder { name: "2009-06 Trip".into(), path: scans.path().into() };
         let loaded =
             crate::event_loader::load_event(&folder, true, |_| Err("no ExifTool".into())).unwrap();
-        let (current, present) = current_items(&loaded);
-        let reconciled = reconcile(&[], &current, &present);
+        let reconciled = reconcile_loaded(&loaded, true, &[]);
         let info = EventInfo { name: "Trip".into(), ..EventInfo::default() };
         let dating = DatingFields {
             precision: rgscan_core::dates::Precision::Month,
@@ -1243,5 +1397,254 @@ mod exported_tests {
         read(&mut view);
         assert_eq!(view.standing, Some(Standing::FolderNotFound), "unchanged, but gone");
         assert_eq!(view.issue_counts(), (0, 0));
+    }
+}
+
+/// ROADMAP Phase 5b: events with photos from several scan folders.
+#[cfg(test)]
+mod several_folders_tests {
+    use super::*;
+    use crate::event_loader::{load_sources, sources_to_load};
+    use rgscan_core::dates::parse_date;
+    use rgscan_core::membership::{finish_move, move_items};
+    use rgscan_core::validate::blocks_export;
+    use rgscan_files::scan::EventFolder;
+    use std::path::Path;
+
+    const TRIP: &str = "2009-06 Trip";
+    const BEACH: &str = "2009-07 Beach";
+
+    fn at(folder: &str, file: &str) -> ItemRef {
+        ItemRef { folder: folder.into(), file: file.into() }
+    }
+
+    /// The home event of `folder` with these items, as saved.
+    fn home(id: &str, folder: &str, files: &[&str]) -> ProjectFile {
+        let mut p = ProjectFile::for_folder(id, folder);
+        p.items = files.iter().map(|f| ItemRecord::new(*f)).collect();
+        p
+    }
+
+    /// Opens the home event of `folder` as the window does, with `all` as the project files
+    /// on disk and `this` as its own project (if it has one yet).
+    fn open(
+        root: &Path,
+        folder: &str,
+        this: Option<&ProjectFile>,
+        all: &[&ProjectFile],
+    ) -> EventView {
+        let event = EventFolder { name: folder.into(), path: root.join(folder) };
+        let sources = sources_to_load(&event, this, Some(root));
+        let loaded = load_sources(&sources, true, |_| Err("no ExifTool".into())).unwrap();
+        let saved = this.map_or(&[][..], |p| &p.items);
+        let reconciled = reconcile_loaded(&loaded, true, saved);
+        let info = EventInfo { name: folder[8..].into(), ..EventInfo::default() };
+        let dating = DatingFields {
+            precision: rgscan_core::dates::Precision::Month,
+            start: Some(parse_date(&folder[..7]).unwrap()),
+            ..DatingFields::default()
+        };
+        let link = ProjectLink {
+            id: this.map(|p| p.id.clone()),
+            can_update: true,
+            ..ProjectLink::default()
+        };
+        let rules = Rules::from_settings(&rgscan_core::settings::Settings::default());
+        let mut view = EventView::new(loaded, reconciled, link, info, dating, rules, 1);
+        if let Some(p) = this {
+            view.membership = Membership::of(p);
+        }
+        view.claims = claims_for(all, this, folder);
+        view.recalculate();
+        view
+    }
+
+    fn keys(view: &EventView) -> Vec<String> {
+        (0..view.len()).map(|p| view.key(p).unwrap()).collect()
+    }
+
+    /// Two scan folders whose files have the same names and different contents.
+    fn library() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (folder, files) in [(TRIP, 3), (BEACH, 2)] {
+            let path = dir.path().join(folder);
+            std::fs::create_dir(&path).unwrap();
+            for n in 1..=files {
+                let name = format!("FastFoto_{n:04}.jpg");
+                std::fs::write(path.join(&name), format!("{folder} {name}")).unwrap();
+            }
+        }
+        dir
+    }
+
+    #[test]
+    fn an_event_shows_photos_from_two_folders() {
+        let dir = library();
+        let root = dir.path();
+        let mut trip =
+            home("trip", TRIP, &["FastFoto_0001.jpg", "FastFoto_0002.jpg", "FastFoto_0003.jpg"]);
+        let mut beach = home("beach", BEACH, &["FastFoto_0001.jpg", "FastFoto_0002.jpg"]);
+        beach.items[0].rotate = Rotation::from_quarter_turns(1);
+        move_items(&mut beach, &mut trip, &[at(BEACH, "FastFoto_0001.jpg")]).unwrap();
+        finish_move(&mut trip);
+
+        // The trip has its own three photos and the beach's first, with its rotation; the
+        // same file name from both folders is told apart by its folder.
+        let mut view = open(root, TRIP, Some(&trip), &[&trip, &beach]);
+        assert_eq!(
+            keys(&view),
+            [
+                "FastFoto_0001.jpg",
+                "FastFoto_0002.jpg",
+                "FastFoto_0003.jpg",
+                "2009-07 Beach/FastFoto_0001.jpg"
+            ]
+        );
+        assert_eq!(view.issue_counts(), (0, 0), "{:?}", view.checked.issues);
+        assert_eq!(view.arrangement.get(3).unwrap().record.rotate.degrees(), 90);
+        assert_eq!(view.folder_of(3), BEACH);
+        let rows = view.table_rows();
+        assert_eq!(rows[3].sources, ["2009-07 Beach/FastFoto_0001.jpg"]);
+        assert_eq!(rows[0].sources, ["FastFoto_0001.jpg"]);
+        view.selection.select_only(3);
+        let (_, details) = view.details();
+        assert!(details.iter().any(|r| r.label == "Scan folder" && r.value == BEACH));
+        // Each photo's file is read from its own folder.
+        let jobs = view.thumb_jobs();
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[3].path, root.join(BEACH).join("FastFoto_0001.jpg"));
+        assert_eq!(jobs[0].path, root.join(TRIP).join("FastFoto_0001.jpg"));
+        assert_ne!(jobs[3].key, jobs[0].key);
+        // The export plan says where each file comes from.
+        let plan = view.current_plan();
+        let sources: Vec<(&str, &str)> =
+            plan.files.iter().map(|f| (f.source_folder.as_str(), f.source.as_str())).collect();
+        assert_eq!(
+            sources,
+            [
+                (TRIP, "FastFoto_0001.jpg"),
+                (TRIP, "FastFoto_0002.jpg"),
+                (TRIP, "FastFoto_0003.jpg"),
+                (BEACH, "FastFoto_0001.jpg")
+            ]
+        );
+        assert_eq!(plan.files[3].final_name, "2009-06 Trip 0004.jpg");
+        let dc_source = |i: usize| {
+            plan.files[i].tags.iter().find(|t| t.tag == "XMP-dc:Source").unwrap().value.clone()
+        };
+        assert_eq!(dc_source(3), "2009-07 Beach/FastFoto_0001.jpg");
+        assert_eq!(dc_source(0), "2009-06 Trip/FastFoto_0001.jpg");
+        // Saved back as it was, with each folder's files now.
+        let saved = view.project_file();
+        assert_eq!(saved.items, trip.items);
+        assert_eq!(saved.home.as_deref(), Some(TRIP));
+        let folders: Vec<_> = saved.sources.iter().map(|s| s.folder.as_str()).collect();
+        assert_eq!(folders, [TRIP, BEACH]);
+        assert_eq!(saved.sources[0].fingerprint.len(), 3);
+        assert_eq!(saved.sources[1].fingerprint.len(), 2, "the whole folder");
+
+        // The beach no longer shows the photo it gave away, and doesn't take it back as new.
+        let view = open(root, BEACH, Some(&beach), &[&trip, &beach]);
+        assert_eq!(keys(&view), ["FastFoto_0002.jpg"]);
+        assert_eq!(view.loaded.sources.len(), 1);
+        assert_eq!(view.project_file().taken, ["FastFoto_0001.jpg"]);
+
+        // A new scan in the beach folder goes to the beach (its home event), not the trip.
+        std::fs::write(root.join(BEACH).join("FastFoto_0003.jpg"), b"new").unwrap();
+        let view = open(root, BEACH, Some(&beach), &[&trip, &beach]);
+        assert_eq!(keys(&view), ["FastFoto_0002.jpg", "FastFoto_0003.jpg"]);
+        let view = open(root, TRIP, Some(&trip), &[&trip, &beach]);
+        assert_eq!(view.len(), 4);
+
+        // A moved-in photo whose file has gone is kept as missing, in its place.
+        std::fs::remove_file(root.join(BEACH).join("FastFoto_0001.jpg")).unwrap();
+        let view = open(root, TRIP, Some(&trip), &[&trip, &beach]);
+        assert_eq!(view.len(), 4);
+        assert_eq!(view.arrangement.get(3).unwrap().presence, Presence::Missing);
+        assert_eq!(view.table_rows()[3].sources, ["2009-07 Beach/FastFoto_0001.jpg (missing)"]);
+        assert!(blocks_export(&view.checked.issues), "a missing included photo is an error");
+
+        // So is the moved-in photo's whole folder: the event still opens.
+        std::fs::rename(root.join(BEACH), root.join("elsewhere")).unwrap();
+        let view = open(root, TRIP, Some(&trip), &[&trip, &beach]);
+        assert_eq!(view.len(), 4);
+        assert!(view.loaded.sources[1].problem.is_some());
+        let saved = view.project_file();
+        assert_eq!(saved.sources[1].fingerprint.len(), 0, "never read: kept as saved");
+    }
+
+    /// A photo in two events (a project file copied by hand, say) is an error in each and
+    /// blocks their export; photos moved out of a folder's event that no event has are a
+    /// warning there.
+    #[test]
+    fn a_photo_claimed_twice_blocks_export() {
+        let dir = library();
+        let root = dir.path();
+        let mut trip =
+            home("trip", TRIP, &["FastFoto_0001.jpg", "FastFoto_0002.jpg", "FastFoto_0003.jpg"]);
+        trip.event = Some(EventInfo { name: "Trip up north".into(), ..EventInfo::default() });
+        let mut copy = home("copy", TRIP, &[]);
+        copy.home = None;
+        copy.items =
+            vec![ItemRecord { folder: Some(TRIP.into()), ..ItemRecord::new("FastFoto_0002.jpg") }];
+        copy.event = Some(EventInfo { name: "Copied".into(), ..EventInfo::default() });
+        let all = [&trip, &copy];
+
+        let view = open(root, TRIP, Some(&trip), &all);
+        let issue = Issue::AlsoInEvents { item: 1, events: vec!["Copied".into()] };
+        assert_eq!(view.checked.issues_of(1).collect::<Vec<_>>(), [&issue]);
+        assert_eq!(
+            issue.to_string(),
+            "This photo is also in \"Copied\". A photo can be in only one event: move it out of one of them before exporting."
+        );
+        assert_eq!(view.issue_counts(), (1, 0));
+        assert!(blocks_export(&view.checked.issues));
+        // The same from the other side, and for a folder with no project yet.
+        let claims = claims_for(&all, Some(&copy), BEACH);
+        assert_eq!(claims.also_in["2009-06 Trip/FastFoto_0002.jpg"], ["Trip up north"]);
+        let view = open(root, TRIP, None, &[&copy]);
+        assert_eq!(view.issue_counts(), (1, 0));
+        assert_eq!(view.checked.issues_of(1).collect::<Vec<_>>(), [&issue]);
+
+        // Moved out, then the event that had them was deleted: they are in no event.
+        let mut trip_after = trip.clone();
+        let mut gone = home("gone", BEACH, &[]);
+        gone.home = None;
+        let moved = [at(TRIP, "FastFoto_0003.jpg"), at(TRIP, "FastFoto_0001.jpg")];
+        move_items(&mut trip_after, &mut gone, &moved).unwrap();
+        let view = open(root, TRIP, Some(&trip_after), &[&trip_after]);
+        assert_eq!(keys(&view), ["FastFoto_0002.jpg"]);
+        let files = vec!["FastFoto_0001.jpg".to_string(), "FastFoto_0003.jpg".to_string()];
+        let issue = Issue::InNoEvent { files };
+        assert_eq!(view.checked.event_issues().collect::<Vec<_>>(), [&issue]);
+        assert_eq!(view.issue_counts(), (0, 1), "a warning: this event can still be exported");
+        assert_eq!(
+            issue.to_string(),
+            "2 photos moved out of this folder's event are in no event now, so they would never be archived: FastFoto_0001.jpg, FastFoto_0003.jpg."
+        );
+    }
+
+    /// A folder renamed only by changing its letter case (Windows and macOS ignore case):
+    /// the project is still its project, and is saved with the new name.
+    #[test]
+    fn a_folder_renamed_only_by_case_keeps_its_project() {
+        if !CASE_INSENSITIVE {
+            return;
+        }
+        let dir = library();
+        let root = dir.path();
+        let mut trip =
+            home("trip", TRIP, &["FastFoto_0001.jpg", "FastFoto_0002.jpg", "FastFoto_0003.jpg"]);
+        let mut beach = home("beach", BEACH, &["FastFoto_0001.jpg", "FastFoto_0002.jpg"]);
+        move_items(&mut beach, &mut trip, &[at(BEACH, "FastFoto_0002.jpg")]).unwrap();
+        finish_move(&mut trip);
+        std::fs::rename(root.join(BEACH), root.join("2009-07 BEACH")).unwrap();
+        let view = open(root, "2009-07 BEACH", Some(&beach), &[&trip, &beach]);
+        assert_eq!(keys(&view), ["FastFoto_0001.jpg"]);
+        assert_eq!(view.issue_counts(), (0, 0), "{:?}", view.checked.issues);
+        assert_eq!(view.project_file().home.as_deref(), Some("2009-07 BEACH"));
+        let view = open(root, TRIP, Some(&trip), &[&trip, &beach]);
+        assert_eq!(view.len(), 4);
+        assert_eq!(view.issue_counts(), (0, 0), "{:?}", view.checked.issues);
     }
 }

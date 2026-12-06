@@ -1,72 +1,248 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Opens one event (ROADMAP Phase 1): list the scan folder, group the files into photo items,
-//! read their existing metadata in one ExifTool command, and suggest a name and date from the
-//! folder name. Only reads; it runs on a background thread.
+//! Opens one event (ROADMAP Phase 1; several scan folders from Phase 5): list each of its scan
+//! folders, group the files into photo items, read their existing metadata in one ExifTool
+//! command, and suggest a name and date from the folder name. Only reads; it runs on a
+//! background thread.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use rgscan_core::folder_name::{FolderSuggestion, parse_folder_name};
 use rgscan_core::grouping::{group, natural_cmp};
+use rgscan_core::membership::folder_key;
 use rgscan_core::model::{IgnoredEntry, ItemWarning, PhotoItem};
+use rgscan_core::paths::CASE_INSENSITIVE;
+use rgscan_core::project::{FingerprintEntry, ProjectFile};
 use rgscan_core::scan_metadata::ScanMetadata;
 use rgscan_files::scan::{EventFolder, read_event_folder};
 use rgscan_metadata::FolderMetadata;
 
+/// Which photo items of a scan folder the event may have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keep {
+    /// All of them.
+    All,
+    /// All but the items with any of these files: a home event without the photos moved to
+    /// other events.
+    AllBut(HashSet<String>),
+    /// Only the items with any of these files: photos of another folder moved into the event.
+    Only(HashSet<String>),
+}
+
+impl Keep {
+    fn keeps(&self, item: &PhotoItem) -> bool {
+        let mut files = item.files().map(|(_, f)| f.name.as_str());
+        match self {
+            Keep::All => true,
+            Keep::AllBut(names) => !files.any(|f| names.contains(f)),
+            Keep::Only(names) => files.any(|f| names.contains(f)),
+        }
+    }
+}
+
+/// A scan folder to read for an event.
+#[derive(Debug, Clone)]
+pub struct SourceToLoad {
+    pub folder: EventFolder,
+    pub keep: Keep,
+}
+
+/// One scan folder of an opened event.
+#[derive(Debug, Clone)]
+pub struct LoadedSource {
+    /// Its name is its path relative to the scans root, as in the project file.
+    pub folder: EventFolder,
+    /// Its items the event may have, as a range of [`LoadedEvent::items`].
+    pub items: Range<usize>,
+    /// The names of all its scan files.
+    pub present: HashSet<String>,
+    /// All its scan files (names and sizes), for the project file.
+    pub fingerprint: Vec<FingerprintEntry>,
+    /// Why it could not be read, if so. Its photos are then shown as missing.
+    pub problem: Option<String>,
+}
+
 /// An opened event, ready to show.
 #[derive(Debug, Clone)]
 pub struct LoadedEvent {
+    /// The event's main folder: the folder opened from the events list.
     pub folder: EventFolder,
+    /// Every folder read, the main folder first.
+    pub sources: Vec<LoadedSource>,
     pub suggestion: FolderSuggestion,
+    /// The items of every folder, one folder after another.
     pub items: Vec<PhotoItem>,
+    /// For each item, its folder (an index into `sources`).
+    pub item_source: Vec<usize>,
+    /// The main folder's files and folders that are not scans.
     pub ignored: Vec<IgnoredEntry>,
-    /// By file name.
-    pub metadata: HashMap<String, ScanMetadata>,
+    /// By folder (an index into `sources`) and file name.
+    metadata: HashMap<(usize, String), ScanMetadata>,
     /// Why metadata could not be read at all, if so. The items are still shown.
     pub metadata_problem: Option<String>,
 }
 
 impl LoadedEvent {
-    pub fn metadata_of(&self, name: &str) -> Option<&ScanMetadata> {
-        self.metadata.get(name)
+    /// The metadata of the file `name` of the item `item` (an index into `items`).
+    pub fn metadata_of(&self, item: usize, name: &str) -> Option<&ScanMetadata> {
+        let source = *self.item_source.get(item)?;
+        self.metadata.get(&(source, name.to_string()))
+    }
+
+    /// The scan folder of the item `item`.
+    pub fn source_of(&self, item: usize) -> &LoadedSource {
+        &self.sources[self.item_source[item]]
+    }
+
+    /// The full path of the file `name` of the item `item`.
+    pub fn path_of(&self, item: usize, name: &str) -> PathBuf {
+        self.source_of(item).folder.path.join(name)
     }
 }
 
-/// Loads `folder`. `read` reads the metadata of the files it is given (absolute paths).
+/// The full path of a scan folder given relative to the scans root (`/` between folders, `""`
+/// for the root itself).
+pub fn folder_path(scans_root: &Path, folder: &str) -> PathBuf {
+    folder
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .fold(scans_root.to_path_buf(), |p, part| p.join(part))
+}
+
+/// The folders to read for the home event of `folder`, whose project is `project` (if it has
+/// one yet): the folder itself without the photos moved to other events, then the folder of
+/// each photo moved into the event, with only those photos.
+pub fn sources_to_load(
+    folder: &EventFolder,
+    project: Option<&ProjectFile>,
+    scans_root: Option<&Path>,
+) -> Vec<SourceToLoad> {
+    let fold = |f: &str| folder_key(f, CASE_INSENSITIVE);
+    let keep = match project {
+        Some(p) if !p.taken.is_empty() => Keep::AllBut(p.taken.iter().cloned().collect()),
+        _ => Keep::All,
+    };
+    let mut sources = vec![SourceToLoad { folder: folder.clone(), keep }];
+    let (Some(p), Some(root)) = (project, scans_root) else { return sources };
+    for s in &p.sources {
+        if fold(&s.folder) == fold(&folder.name)
+            || p.home.as_deref().is_some_and(|h| fold(h) == fold(&s.folder))
+        {
+            continue;
+        }
+        let files = p
+            .items
+            .iter()
+            .filter(|r| r.folder.as_deref().is_some_and(|f| fold(f) == fold(&s.folder)))
+            .map(|r| r.file.clone())
+            .collect();
+        sources.push(SourceToLoad {
+            folder: EventFolder { name: s.folder.clone(), path: folder_path(root, &s.folder) },
+            keep: Keep::Only(files),
+        });
+    }
+    sources
+}
+
+/// Loads the event of one scan folder, with all its items.
+#[cfg(test)]
 pub fn load_event(
     folder: &EventFolder,
     grouping: bool,
     read: impl FnOnce(Vec<PathBuf>) -> Result<FolderMetadata, String>,
 ) -> Result<LoadedEvent, String> {
-    let listing = read_event_folder(&folder.path)
-        .map_err(|e| format!("The folder {} could not be read: {e}", folder.path.display()))?;
-    let grouped = group(listing.files, grouping);
-    let mut ignored = listing.other;
-    ignored.extend(grouped.ignored);
-    ignored.sort_by(|a, b| natural_cmp(&a.name, &b.name));
-    let mut items = grouped.items;
+    load_sources(&[SourceToLoad { folder: folder.clone(), keep: Keep::All }], grouping, read)
+}
 
-    let paths: Vec<PathBuf> = items
-        .iter()
-        .flat_map(|i| i.files().map(|(_, f)| folder.path.join(&f.name)).collect::<Vec<_>>())
-        .collect();
+/// Loads an event from its scan folders, the main folder first. `read` reads the metadata of
+/// the files it is given (absolute paths), once for all the folders. The main folder must be
+/// readable; another folder that is not is reported in its [`LoadedSource::problem`].
+pub fn load_sources(
+    sources: &[SourceToLoad],
+    grouping: bool,
+    read: impl FnOnce(Vec<PathBuf>) -> Result<FolderMetadata, String>,
+) -> Result<LoadedEvent, String> {
+    let main = &sources.first().ok_or("The event has no scan folder.")?.folder;
+    let mut items = Vec::new();
+    let mut item_source = Vec::new();
+    let mut loaded_sources = Vec::new();
+    let mut ignored = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        let folder = &source.folder;
+        let listing = match read_event_folder(&folder.path) {
+            Ok(l) => l,
+            Err(e) if index == 0 => {
+                return Err(format!("The folder {} could not be read: {e}", folder.path.display()));
+            }
+            Err(e) => {
+                tracing::warn!("reading {}: {e}", folder.path.display());
+                loaded_sources.push(LoadedSource {
+                    folder: folder.clone(),
+                    items: items.len()..items.len(),
+                    present: HashSet::new(),
+                    fingerprint: Vec::new(),
+                    problem: Some(e.to_string()),
+                });
+                continue;
+            }
+        };
+        let grouped = group(listing.files, grouping);
+        if index == 0 {
+            ignored = listing.other;
+            ignored.extend(grouped.ignored);
+            ignored.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        }
+        let mut fingerprint: Vec<FingerprintEntry> = grouped
+            .items
+            .iter()
+            .flat_map(|i| {
+                i.files().map(|(_, f)| FingerprintEntry { name: f.name.clone(), size: f.size })
+            })
+            .collect();
+        fingerprint.sort_by(|a, b| a.name.cmp(&b.name));
+        let present = fingerprint.iter().map(|f| f.name.clone()).collect();
+        let start = items.len();
+        for item in grouped.items.into_iter().filter(|i| source.keep.keeps(i)) {
+            items.push(item);
+            item_source.push(index);
+        }
+        loaded_sources.push(LoadedSource {
+            folder: folder.clone(),
+            items: start..items.len(),
+            present,
+            fingerprint,
+            problem: None,
+        });
+    }
+
+    // One ExifTool command for every folder's files.
+    let mut wanted: HashMap<PathBuf, (usize, String)> = HashMap::new();
+    let mut paths = Vec::new();
+    for (item, &source) in items.iter().zip(&item_source) {
+        for (_, f) in item.files() {
+            let path = loaded_sources[source].folder.path.join(&f.name);
+            wanted.insert(path.clone(), (source, f.name.clone()));
+            paths.push(path);
+        }
+    }
     let mut metadata = HashMap::new();
     let mut metadata_problem = None;
     if !paths.is_empty() {
         match read(paths) {
             Ok(read) => {
                 if !read.errors.is_empty() {
-                    tracing::warn!("reading {}: {}", folder.path.display(), read.errors);
+                    tracing::warn!("reading {}: {}", main.path.display(), read.errors);
                 }
                 for (path, m) in read.files {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        metadata.insert(name.to_string(), m);
+                    if let Some(key) = wanted.remove(&path) {
+                        metadata.insert(key, m);
                     }
                 }
-                for item in &mut items {
+                for (item, &source) in items.iter_mut().zip(&item_source) {
                     let mut warnings = Vec::new();
                     for (_, file) in item.files() {
-                        match metadata.get(&file.name) {
+                        match metadata.get(&(source, file.name.clone())) {
                             Some(m) => warnings.extend(
                                 m.problems()
                                     .into_iter()
@@ -86,9 +262,11 @@ pub fn load_event(
     }
 
     Ok(LoadedEvent {
-        suggestion: parse_folder_name(&folder.name),
-        folder: folder.clone(),
+        suggestion: parse_folder_name(&main.name),
+        folder: main.clone(),
+        sources: loaded_sources,
         items,
+        item_source,
         ignored,
         metadata,
         metadata_problem,
@@ -106,7 +284,7 @@ mod tests {
     use rgscan_core::arrangement::{Arrangement, Side};
     use rgscan_core::folder_name::Precision;
     use rgscan_core::model::IgnoreReason;
-    use rgscan_core::project::{ProjectFile, Rotation, reconcile};
+    use rgscan_core::project::{ProjectFile, Rotation};
     use rgscan_files::project_store::{ProjectStore, SaveRequest};
     use rgscan_files::scan::{list_events, list_scans_root};
     use rgscan_files::thumb_cache::ThumbCache;
@@ -185,11 +363,11 @@ mod tests {
             for event in &events {
                 let loaded = load_event(event, grouping, reader(&mut tool)).unwrap();
                 assert_eq!(loaded.metadata_problem, None, "{}", event.name);
-                for item in &loaded.items {
+                for (index, item) in loaded.items.iter().enumerate() {
                     for (_, file) in item.files() {
                         let path = event.path.join(&file.name);
                         let orientation =
-                            loaded.metadata_of(&file.name).and_then(|m| m.orientation);
+                            loaded.metadata_of(index, &file.name).and_then(|m| m.orientation);
                         make_thumbnail(Some(&cache), &path, orientation, |_| {}).unwrap();
                         let job = PreviewJob {
                             key: file.name.clone(),
@@ -203,13 +381,12 @@ mod tests {
                         make_preview(&job).unwrap();
                     }
                 }
-                let (current, present) = crate::event_view::current_items(&loaded);
                 let existing = store.index().unwrap();
                 let found = existing.find(&event.name).cloned();
-                let reconciled = reconcile(
+                let reconciled = crate::event_view::reconcile_loaded(
+                    &loaded,
+                    true,
                     found.as_ref().map_or(&[][..], |(_, p)| &p.items),
-                    &current,
-                    &present,
                 );
                 let mut arrangement = Arrangement::new(reconciled.entries, Default::default());
                 let all: BTreeSet<usize> = (0..arrangement.len()).collect();
@@ -292,7 +469,7 @@ mod tests {
         assert!(orphan.front.is_none() && !orphan.warnings.is_empty());
         assert_eq!(e.items[10].back.as_ref().unwrap().name, "FastFoto_0011_b.jpg");
         let date = |e: &LoadedEvent, i: usize| {
-            e.metadata_of(&e.items[i].main_file().name)
+            e.metadata_of(i, &e.items[i].main_file().name)
                 .and_then(|m| m.existing_date())
                 .map(|d| d.to_string())
         };
@@ -301,7 +478,7 @@ mod tests {
             date(&e, 4).as_deref(),
             Some("2009-06-20 15:30:00 +10:00 (IPTC:DateCreated + TimeCreated)")
         );
-        assert_eq!(e.metadata_of("FastFoto_0004.jpg").unwrap().orientation, Some(6));
+        assert_eq!(e.metadata_of(3, "FastFoto_0004.jpg").unwrap().orientation, Some(6));
         assert_eq!(date(&e, 1), None);
 
         let e = load("2005 School Photos");

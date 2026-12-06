@@ -82,6 +82,11 @@ impl ProjectIndex {
         let key = folder_key(folder);
         self.projects.iter().find(|(_, p)| p.home.as_deref().is_some_and(|h| folder_key(h) == key))
     }
+
+    /// The project with this id (an event made by moving photos has no home folder).
+    pub fn find_id(&self, id: &str) -> Option<&(PathBuf, ProjectFile)> {
+        self.projects.iter().find(|(_, p)| p.id == id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +229,9 @@ mod tests {
             assert!(index.find("2009-06 QUEENSLAND holiday").is_some());
         }
         assert!(index.find("1987 Christmas").is_none());
+        // By project id, for an event made by moving photos, which has no home folder.
+        assert_eq!(index.find_id(&p.id).map(|(_, f)| f), Some(&changed));
+        assert!(index.find_id("nothing-00000000").is_none());
         // Only the project file is there: no temporary file left behind.
         assert_eq!(fs::read_dir(s.store.dir()).unwrap().count(), 1);
     }

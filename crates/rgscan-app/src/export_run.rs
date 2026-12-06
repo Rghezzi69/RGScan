@@ -35,8 +35,9 @@ use rgscan_metadata::{
 #[derive(Debug, Clone)]
 pub struct ExportJob {
     pub plan: ExportPlan,
-    /// The event's scan folder: the plan's sources are names in it.
-    pub scan_folder: PathBuf,
+    /// The event's scan folders, by their names in the plan (relative to the scans root): each
+    /// file is read from its own folder.
+    pub scan_folders: BTreeMap<String, PathBuf>,
     pub archive_root: PathBuf,
     /// `<archive root>\_RGScan\logs`.
     pub logs_dir: PathBuf,
@@ -49,6 +50,19 @@ pub struct ExportJob {
     pub resume: Option<PathBuf>,
     /// For tests: fail (or, with `crash`, stop as a crash would) at a step of a file.
     pub fault: Option<Fault>,
+}
+
+impl ExportJob {
+    /// The scan a file of the plan is made from.
+    pub fn source_path(&self, f: &FilePlan) -> Result<PathBuf, String> {
+        match self.scan_folders.get(&f.source_folder) {
+            Some(folder) => Ok(folder.join(&f.source)),
+            None => Err(format!(
+                "{} is in the folder \"{}\", which is not one of the event's scan folders.",
+                f.source, f.source_folder
+            )),
+        }
+    }
 }
 
 /// The steps of one file, in order (for failure injection and messages).
@@ -259,7 +273,7 @@ impl Run<'_> {
     /// Writes, checks and places one file. Returns its log record.
     fn export_file(&mut self, index: usize, f: &FilePlan) -> Result<FileRecord, Failure> {
         let job = self.job;
-        let source = job.scan_folder.join(&f.source);
+        let source = job.source_path(f).map_err(at(Step::HashSource))?;
         let temp = self.folder.path_of(&f.temp_name);
         let before = stamp(&source).map_err(|e| at(Step::HashSource)(e.to_string()))?;
         fault(job, index, Step::HashSource)?;
@@ -369,7 +383,7 @@ impl Run<'_> {
     /// rename and the log line) is checked like a new copy, and kept only if it is right.
     fn adopt(&mut self, f: &FilePlan) -> Result<FileRecord, String> {
         let job = self.job;
-        let source = job.scan_folder.join(&f.source);
+        let source = job.source_path(f)?;
         let placed = self.folder.path_of(&f.final_name);
         let tags = tags_to_check(f);
         let src = read_back(self.tool, &source, &tags).map_err(|e| e.to_string())?;
@@ -476,7 +490,8 @@ pub fn run(
             // Free space for what will be written (§10.1 step 3).
             let mut bytes = 0u64;
             for f in &plan.files {
-                match stamp(&job.scan_folder.join(&f.source)) {
+                let stamped = job.source_path(f).and_then(|p| stamp(&p).map_err(|e| e.to_string()));
+                match stamped {
                     Ok(s) => bytes += s.size,
                     Err(e) => return fail(format!("{} cannot be read: {e}", f.source), None),
                 }

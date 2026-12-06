@@ -12,9 +12,10 @@
 //! stops in between, [`recover`] finishes the move. Nothing here touches the scans: a move
 //! only changes project files.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
+use crate::paths::CASE_INSENSITIVE;
 use crate::project::{ItemRecord, ItemRef, Moving, ProjectFile, SourceFolder};
 
 /// An event that has a photo item.
@@ -37,30 +38,42 @@ pub enum MembershipProblem {
 }
 
 /// Checks that no item is in two events and none moved out of its home event is lost.
-/// `projects` are all the readable project files.
+/// `projects` are all the readable project files. Folder names are compared as this
+/// platform's file systems compare them ([`CASE_INSENSITIVE`]).
 pub fn check(projects: &[&ProjectFile]) -> Vec<MembershipProblem> {
-    let mut homes: HashMap<&str, &ProjectFile> = HashMap::new();
+    check_folders(projects, CASE_INSENSITIVE)
+}
+
+/// [`check`], with folder names that differ only in letter case taken as the same folder if
+/// `case_insensitive` (a folder renamed only by changing case).
+pub fn check_folders(projects: &[&ProjectFile], case_insensitive: bool) -> Vec<MembershipProblem> {
+    let fold = |folder: &str| folder_key(folder, case_insensitive);
+    let mut homes: BTreeMap<String, &ProjectFile> = BTreeMap::new();
     for p in projects {
         if let Some(home) = p.home.as_deref() {
-            homes.entry(home).or_insert(p);
+            homes.entry(fold(home)).or_insert(p);
         }
     }
-    let mut claims: BTreeMap<ItemRef, Vec<Claimant>> = BTreeMap::new();
+    // By folded folder and file: the item as first named, and who has it.
+    let mut claims: BTreeMap<(String, String), (ItemRef, Vec<Claimant>)> = BTreeMap::new();
     for p in projects {
         for r in &p.items {
             let claimant = Claimant::Project(p.id.clone());
-            let list = claims.entry(p.item_ref(r)).or_default();
+            let item = p.item_ref(r);
+            let (_, list) = claims
+                .entry((fold(&item.folder), item.file.clone()))
+                .or_insert_with(|| (item, Vec::new()));
             if !list.contains(&claimant) {
                 list.push(claimant);
             }
         }
     }
     // A home event also has every item of its folder that it doesn't list as taken.
-    for (item, list) in claims.iter_mut() {
-        if item.folder.is_empty() {
+    for ((folder, _), (item, list)) in claims.iter_mut() {
+        if folder.is_empty() {
             continue;
         }
-        let home = match homes.get(item.folder.as_str()) {
+        let home = match homes.get(folder) {
             Some(h) if h.taken.contains(&item.file) => continue,
             Some(h) => Claimant::Project(h.id.clone()),
             None => Claimant::FolderEvent(item.folder.clone()),
@@ -70,21 +83,27 @@ pub fn check(projects: &[&ProjectFile]) -> Vec<MembershipProblem> {
         }
     }
     let mut problems = Vec::new();
-    for (item, mut events) in claims.clone() {
+    for (item, mut events) in claims.values().cloned() {
         if events.len() > 1 {
             events.sort();
             problems.push(MembershipProblem::InSeveralEvents { item, events });
         }
     }
-    for (home, p) in &homes {
+    for (folder, p) in &homes {
         for file in &p.taken {
-            let item = ItemRef { folder: (*home).to_string(), file: file.clone() };
-            if !claims.contains_key(&item) {
+            if !claims.contains_key(&(folder.clone(), file.clone())) {
+                let home = p.home.clone().unwrap_or_default();
+                let item = ItemRef { folder: home, file: file.clone() };
                 problems.push(MembershipProblem::InNoEvent { item, home: p.id.clone() });
             }
         }
     }
     problems
+}
+
+/// A folder name as the file system compares it.
+pub fn folder_key(folder: &str, case_insensitive: bool) -> String {
+    if case_insensitive { folder.to_lowercase() } else { folder.to_string() }
 }
 
 /// Why items can't be moved.
@@ -118,8 +137,9 @@ pub fn move_items(
     if !from.can_update() || !to.can_update() {
         return Err(MoveError::NewerVersion);
     }
-    let have: HashSet<ItemRef> = to.items.iter().map(|r| to.item_ref(r)).collect();
-    if let Some(item) = items.iter().find(|i| have.contains(i)) {
+    let have: HashSet<(String, String)> =
+        to.items.iter().map(|r| folded(&to.item_ref(r))).collect();
+    if let Some(item) = items.iter().find(|i| have.contains(&folded(i))) {
         return Err(MoveError::AlreadyInEvent(item.clone()));
     }
     let records = give(from, items, true)?;
@@ -155,21 +175,19 @@ fn give(
 ) -> Result<Vec<ItemRecord>, MoveError> {
     let mut out = Vec::new();
     for item in items {
-        let found = from.items.iter().position(|r| from.item_ref(r) == *item);
+        let found = from.items.iter().position(|r| folded(&from.item_ref(r)) == folded(item));
         let Some(i) = found else {
             if strict {
                 return Err(MoveError::NotInEvent(item.clone()));
             }
-            if from.home.as_deref() == Some(item.folder.as_str())
-                && !from.taken.contains(&item.file)
-            {
+            if is_home(from, &item.folder) && !from.taken.contains(&item.file) {
                 from.taken.push(item.file.clone());
             }
             continue;
         };
         let mut record = from.items.remove(i);
         record.folder = Some(item.folder.clone());
-        if from.home.as_deref() == Some(item.folder.as_str()) && !from.taken.contains(&item.file) {
+        if is_home(from, &item.folder) && !from.taken.contains(&item.file) {
             from.taken.push(item.file.clone());
         }
         out.push(record);
@@ -184,10 +202,10 @@ fn take(to: &mut ProjectFile, from_id: &str, records: Vec<ItemRecord>) {
     for mut record in records {
         let folder = record.folder.clone().unwrap_or_default();
         moved.push(ItemRef { folder: folder.clone(), file: record.file.clone() });
-        if to.home.as_deref() == Some(folder.as_str()) {
+        if is_home(to, &folder) {
             record.folder = None;
             to.taken.retain(|f| *f != record.file);
-        } else if to.source(&folder).is_none() {
+        } else if !to.sources.iter().any(|s| same_folder(&s.folder, &folder)) {
             to.sources.push(SourceFolder { folder, fingerprint: Vec::new() });
         }
         to.items.push(record);
@@ -197,9 +215,26 @@ fn take(to: &mut ProjectFile, from_id: &str, records: Vec<ItemRecord>) {
 
 /// Keeps the home folder and the folders the event still has items from.
 fn prune_sources(p: &mut ProjectFile) {
-    let used: HashSet<String> = p.items.iter().map(|r| p.folder_of(r).to_string()).collect();
+    let used: HashSet<String> =
+        p.items.iter().map(|r| folder_key(p.folder_of(r), CASE_INSENSITIVE)).collect();
     let home = p.home.clone();
-    p.sources.retain(|s| home.as_deref() == Some(s.folder.as_str()) || used.contains(&s.folder));
+    p.sources.retain(|s| {
+        home.as_deref().is_some_and(|h| same_folder(h, &s.folder))
+            || used.contains(&folder_key(&s.folder, CASE_INSENSITIVE))
+    });
+}
+
+fn same_folder(a: &str, b: &str) -> bool {
+    folder_key(a, CASE_INSENSITIVE) == folder_key(b, CASE_INSENSITIVE)
+}
+
+fn is_home(p: &ProjectFile, folder: &str) -> bool {
+    p.home.as_deref().is_some_and(|h| same_folder(h, folder))
+}
+
+/// An item by its folder as the file system compares it, and its file.
+fn folded(item: &ItemRef) -> (String, String) {
+    (folder_key(&item.folder, CASE_INSENSITIVE), item.file.clone())
 }
 
 /// Why photos can't be moved into or out of an event (the maintainer's decision, 2026-12-05).
@@ -441,6 +476,34 @@ mod tests {
         );
     }
 
+    /// A folder renamed only by changing its letter case is the same folder where the file
+    /// system ignores case, and two folders where it doesn't.
+    #[test]
+    fn folder_names_differing_only_in_case() {
+        let mut trip = home("trip", "2009-06 Trip", 2);
+        let mut beach = new_event("beach");
+        move_items(&mut trip, &mut beach, &[at("2009-06 Trip", "2.jpg")]).unwrap();
+        finish_move(&mut beach);
+        // The folder renamed to "2009-06 TRIP", and its event saved since.
+        trip.home = Some("2009-06 TRIP".into());
+        trip.sources[0].folder = "2009-06 TRIP".into();
+        assert_eq!(check_folders(&[&trip, &beach], true), []);
+        let problems = check_folders(&[&trip, &beach], false);
+        assert!(
+            problems.contains(&MembershipProblem::InNoEvent {
+                item: at("2009-06 TRIP", "2.jpg"),
+                home: "trip".into()
+            }),
+            "{problems:?}"
+        );
+        // Moving it back home finds the home folder whatever its case.
+        if CASE_INSENSITIVE {
+            move_items(&mut beach, &mut trip, &[at("2009-06 Trip", "2.jpg")]).unwrap();
+            assert!(trip.taken.is_empty());
+            assert_eq!(trip.items[1].folder, None);
+            assert_eq!(trip.sources.len(), 1);
+        }
+    }
     #[test]
     fn exported_events_refuse_moves() {
         let mut p = home("trip", "2009-06 Trip", 1);
