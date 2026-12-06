@@ -244,6 +244,21 @@ impl PendingSaves {
         self.events.get(event).and_then(|t| t.failure.as_deref())
     }
 
+    /// True if a save of the event is on its way or has failed.
+    pub fn is_pending(&self, event: &PathBuf) -> bool {
+        self.events.contains_key(event)
+    }
+
+    /// True if any save is on its way or has failed.
+    pub fn any_pending(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    /// The name of the event, as its saves give it.
+    pub fn name(&self, event: &PathBuf) -> Option<String> {
+        self.events.get(event).map(|t| t.job.folder_name.clone())
+    }
+
     /// True if any event's changes are unsaved because a save failed.
     pub fn any_failed(&self) -> bool {
         self.events.values().any(|t| t.failure.is_some())

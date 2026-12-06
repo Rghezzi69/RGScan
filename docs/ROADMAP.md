@@ -75,6 +75,7 @@ FastFoto batches will not always match events, especially for an unsorted collec
 - Loose scans (directly in the scans root, shown as a warning since Phase 1) could be split into events.
 - Renamed event folders: when a folder with no project is opened, look for an unattached project (one whose source folder no longer exists) with a matching fingerprint, and offer to reconnect it.
 - The maintainer's decisions (2026-12-05): one **Move to** operation, to a new event (split) or an existing one, also used to move items back, with **Add photos from…** as a shortcut for moving all of another event's items; both projects are saved together, with recovery after an interruption, and the undo history of both events is cleared after a move; moves are refused while either event is exported with its archive folder there, or has an unfinished export; new scans in a folder go to its home event; loose scans appear as an entry that can only be moved from; a renamed folder is offered for reconnection when at least 90% of its recorded files match and only one project qualifies; a new event copies the fields of the one it was split from; every exported file gets `XMP-dc:Source`, its path relative to the scans root.
+- The maintainer's request (2026-12-06): **Bring back to this event** for photos moved out of their home event that no event holds (one confirmed operation; they return at the end), and a ⚠ "N photos in no event" mark on that folder in the events list.
 
 **Done when:** split and merged events export correctly, and no source file can be archived twice.
 

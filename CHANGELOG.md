@@ -40,6 +40,22 @@ Moving photos between events, loose scans, renamed folders.
   - Folder names are compared as the file system compares them: a folder renamed only by
     changing its letter case keeps its project, and is saved with its new name.
   - Projects can be found by id, for events made by moving photos (5c).
+- Milestone 5c, moving photos in the window:
+  - **Move to…** (toolbar and right-click menu): the selected photos to a new event (named in
+    the dialog, with the other fields copied) or an existing one. **Add photos from…**: all
+    the photos of another event or folder to the end of this one. One dialog says what will
+    happen; the event is then opened afresh, so the undo history of both events is cleared.
+  - Both project files are saved in order (the receiving event with its record, then the
+    giving one, then the record cleared). An interrupted move is finished at the next
+    Refresh or start-up.
+  - Moves are refused, with nothing changed, while either event is exported with its
+    archive folder there, has an unfinished export, was made by a newer RGScan, has unsaved
+    changes, or has a scan folder that isn't available.
+  - The events list shows events made by moving photos (in italics, with the folders their
+    photos come from) and folders whose photos have all moved ("All photos moved").
+  - **Bring back to this event…** for photos moved out of a folder's event that no event has,
+    and a ⚠ "N photos in no event" note on that folder in the events list (the maintainer's
+    request, 2026-12-06).
 
 ### Changed
 
@@ -52,7 +68,8 @@ Moving photos between events, loose scans, renamed folders.
 ### Docs
 
 - SPECIFICATION §8.3 (a photo in two events), §9 (`XMP-dc:Source`) and §13 (project file
-  version 4, opening an event from several folders); ROADMAP Phase 5 (the
+  version 4, opening an event from several folders, recovery), §12 (moving photos, Bring
+  back, the events list); ROADMAP Phase 5 (the
   maintainer's decisions) and Phase 6 (a search and filter box for the events list).
 
 ## [0.5.0] - 2026-12-05 (Phase 4)

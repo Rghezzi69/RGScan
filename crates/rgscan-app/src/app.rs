@@ -33,15 +33,17 @@ use rgscan_files::{AppDirs, OwnAreas, ScansGuard};
 use slint::platform::Key;
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 
-use crate::event_loader::{LoadedEvent, load_sources, sources_to_load};
+use crate::event_loader::{LoadedEvent, load_sources, main_folder, sources_to_load};
 use crate::event_view::{
     ArchiveQuery, Claims, EventView, Membership, Preview, ProjectLink, ROLE_BACK, ROLE_ENHANCED,
     ROLE_FRONT, Rules, claims_for, reconcile_loaded,
 };
 use crate::exiftool_service::{ExifToolService, Status};
+use crate::moving::{Listed, Target, list_note, listed, recover_moves, same_folder};
 
 mod exporting;
 mod forms;
+mod moving_ui;
 use crate::exit_reason;
 use crate::renderer;
 use crate::saving::{
@@ -81,12 +83,83 @@ enum Field {
 /// The dialog's inputs, with the checked roots, once they have been found valid.
 type Validated = (String, String, String, Roots);
 
+/// One event in the events list (Phase 5c): a scan folder's own event, or an event made by
+/// moving photos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    pub name: String,
+    pub target: Target,
+    /// Which event: the folder's path, or the project file of an event made by moving photos.
+    pub key: PathBuf,
+    pub status_key: String,
+    /// 0 a scan folder, 1 an event made by moving photos, 2 a folder whose photos have all
+    /// moved.
+    pub kind: i32,
+    pub note: String,
+    pub note_warning: bool,
+}
+
+/// The events list: every scan folder, then every event made by moving photos that still has
+/// photos, in name order.
+fn list_entries(folders: &[EventFolder], listed: &[Listed]) -> Vec<ListEntry> {
+    let mut entries: Vec<ListEntry> = folders
+        .iter()
+        .map(|f| {
+            let p =
+                listed.iter().find(|l| l.home.as_deref().is_some_and(|h| same_folder(h, &f.name)));
+            let (note, note_warning) = list_note(p);
+            let all_moved = p.is_some_and(|p| p.items == 0 && p.taken > 0);
+            ListEntry {
+                name: f.name.clone(),
+                target: Target::Folder(f.clone()),
+                key: f.path.clone(),
+                status_key: folder_key(&f.name),
+                kind: if all_moved { 2 } else { 0 },
+                note,
+                note_warning,
+            }
+        })
+        .collect();
+    for p in listed.iter().filter(|p| p.home.is_none() && p.items > 0) {
+        let (note, note_warning) = list_note(Some(p));
+        entries.push(ListEntry {
+            name: p.name.clone(),
+            target: Target::Project(p.id.clone()),
+            key: p.path.clone(),
+            status_key: format!("#{}", p.id),
+            kind: 1,
+            note,
+            note_warning,
+        });
+    }
+    entries.sort_by(|a, b| rgscan_core::grouping::natural_cmp(&a.name, &b.name));
+    entries
+}
+
+/// The line above the photos about photos moved out of this folder's event that no event has
+/// (the maintainer's request, 2026-12-06), shown with "Bring back to this event…".
+fn lost_text(files: &[String]) -> String {
+    match files {
+        [] => String::new(),
+        [one] => format!("1 photo moved out of this folder's event is in no event now: {one}."),
+        many => format!(
+            "{} photos moved out of this folder's event are in no event now: {}.",
+            many.len(),
+            some_names(many)
+        ),
+    }
+}
+
 /// What opening an event found, made on a background thread.
 pub struct Opened {
     loaded: LoadedEvent,
     reconciled: rgscan_core::project::Reconciled,
     project: ProjectLink,
-    /// A project file was found for this folder.
+    /// Which event, and its name.
+    key: PathBuf,
+    status_key: String,
+    name: String,
+    /// A project file was found for this event.
     existed: bool,
     /// The event's fields and date settings from its project file (`None` if there is no
     /// file, or it is a version 1 file).
@@ -120,13 +193,23 @@ pub struct App {
     exiftool_notice: Option<String>,
     validation: u64,
     validated: Option<Validated>,
-    /// The scan folders, as listed last.
-    events: Vec<EventFolder>,
-    /// The events list status of the folders (by [`folder_key`]) that have a project file:
+    /// The scan folders and the project files, as listed last, and the events list made from
+    /// them.
+    folders: Vec<EventFolder>,
+    listed: Vec<Listed>,
+    entries: Vec<ListEntry>,
+    /// A move is being saved: editing, moving and recovery wait.
+    moving: bool,
+    /// The Move dialog, while it is open.
+    move_dialog: Option<moving_ui::MoveDialog>,
+    /// Open this event once the list has been read again (after a move).
+    reopen: Option<PathBuf>,
+    /// The events list status of the events that have a project file, by their status key
+    /// ([`folder_key`] of a folder, `#` and the id of an event made by moving photos):
     /// 1 in progress, 2 exported, 3 changed since export, 4 export unfinished.
     statuses: HashMap<String, i32>,
     listing: u64,
-    /// The event that is open (or opening), by its folder.
+    /// The event that is open (or opening), by its key ([`ListEntry::key`]).
     open: Option<PathBuf>,
     opening: u64,
     view: Option<EventView>,
@@ -249,7 +332,12 @@ impl App {
             exiftool_notice: None,
             validation: 0,
             validated: None,
-            events: Vec::new(),
+            folders: Vec::new(),
+            listed: Vec::new(),
+            entries: Vec::new(),
+            moving: false,
+            move_dialog: None,
+            reopen: None,
             statuses: HashMap::new(),
             listing: 0,
             open: None,
@@ -316,6 +404,7 @@ impl App {
         window.on_table_sort(|c| with_app(move |app| app.table_sort(c)));
         App::install_forms(window);
         App::install_export(window);
+        App::install_moving(window);
 
         with_app(|app| {
             app.show_notices();
@@ -427,8 +516,8 @@ impl App {
         });
     }
 
-    /// Lists the scan folders again (Refresh, F5, or after the roots changed), with which of
-    /// them have a project file.
+    /// Lists the scan folders and project files again (Refresh, F5, after the roots changed,
+    /// after a move). Moves that were interrupted are finished first (Phase 5c).
     fn refresh_events(&mut self) {
         let Some(w) = self.window.upgrade() else { return };
         self.retry_saves();
@@ -443,11 +532,13 @@ impl App {
             self.show_events(RootListing::default(), "Choose the scans root in Settings.".into());
             return;
         };
-        if self.events.is_empty() {
+        if self.entries.is_empty() {
             w.set_events_message("Looking for scan folders…".into());
         }
         let store =
             self.settings.archive_root.as_ref().map(|a| ProjectStore::new(a, self.guard.clone()));
+        // Not while a move is being saved, nor while the open event has changes on their way.
+        let may_recover = !self.moving && !self.pending.any_pending();
         thread::spawn(move || {
             let result = list_scans_root(&root).map_err(|e| {
                 tracing::warn!("listing {}: {e}", root.display());
@@ -455,19 +546,35 @@ impl App {
             });
             let mut statuses = HashMap::new();
             let mut problems = Vec::new();
+            let mut projects = Vec::new();
+            let mut recovered = Vec::new();
             if let Some(store) = store {
+                if may_recover {
+                    match recover_moves(&store, &root) {
+                        Ok(ids) => recovered = ids,
+                        Err(e) => {
+                            tracing::warn!("finishing an interrupted move: {e}");
+                            problems.push(format!(
+                                "A move of photos between events could not be finished yet ({e}). RGScan tries again at the next Refresh (F5)."
+                            ));
+                        }
+                    }
+                }
                 match store.index() {
                     Ok(index) => {
                         statuses = index
                             .projects
                             .iter()
-                            .filter_map(|(_, p)| {
-                                // Events made by moving photos are listed from Phase 5c.
-                                let home = p.home.as_deref()?;
-                                Some((folder_key(home), exporting::list_status(p)))
+                            .map(|(_, p)| {
+                                let key = match p.home.as_deref() {
+                                    Some(home) => folder_key(home),
+                                    None => format!("#{}", p.id),
+                                };
+                                (key, exporting::list_status(p))
                             })
                             .collect();
-                        for (path, e) in index.unreadable {
+                        projects = listed(&index);
+                        for (path, e) in &index.unreadable {
                             tracing::warn!("unreadable project file {}: {e}", path.display());
                             problems.push(format!(
                                 "A project file could not be read, so it is left as it is: {} ({e}).",
@@ -489,8 +596,14 @@ impl App {
                     return;
                 }
                 app.statuses = statuses;
+                app.listed = projects;
                 for p in problems {
                     app.add_notice(p);
+                }
+                // A finished move changed the open event's project: read it again.
+                let open_id = app.view.as_ref().and_then(|v| v.project.id.clone());
+                if open_id.is_some_and(|id| recovered.contains(&id)) {
+                    app.reopen = app.open.clone();
                 }
                 match result {
                     Ok(listing) => {
@@ -517,29 +630,40 @@ impl App {
         let Some(w) = self.window.upgrade() else { return };
         let RootListing { events, loose_scans } = listing;
         w.set_loose_scans(loose_scans_warning(loose_scans).into());
-        self.events = events;
+        self.folders = events;
         self.show_event_rows();
         w.set_events_message(message.into());
-        // Keep the open event if its folder is still there.
-        let selected =
-            self.open.as_ref().and_then(|p| self.events.iter().position(|e| &e.path == p));
-        match selected {
-            Some(i) => w.set_selected_event(i as i32),
-            None => self.close_event(),
+        // Keep the open event if it is still there; open the one asked for after a move.
+        let wanted = self.reopen.take();
+        let key = wanted.as_ref().or(self.open.as_ref());
+        let selected = key.and_then(|k| self.entries.iter().position(|e| &e.key == k));
+        match (selected, wanted.is_some()) {
+            (Some(i), true) => self.open_event(i as i32),
+            (Some(i), false) => w.set_selected_event(i as i32),
+            (None, _) => self.close_event(),
         }
     }
 
-    fn show_event_rows(&self) {
+    fn show_event_rows(&mut self) {
         let Some(w) = self.window.upgrade() else { return };
+        self.entries = list_entries(&self.folders, &self.listed);
         let model: Vec<EventRow> = self
-            .events
+            .entries
             .iter()
             .map(|e| EventRow {
                 name: e.name.as_str().into(),
-                status: self.statuses.get(&folder_key(&e.name)).copied().unwrap_or(0),
+                status: self.statuses.get(&e.status_key).copied().unwrap_or(0),
+                kind: e.kind,
+                note: e.note.as_str().into(),
+                note_warning: e.note_warning,
             })
             .collect();
         w.set_events(ModelRc::new(VecModel::from(model)));
+        if let Some(i) =
+            self.open.as_ref().and_then(|k| self.entries.iter().position(|e| &e.key == k))
+        {
+            w.set_selected_event(i as i32);
+        }
     }
 
     fn close_event(&mut self) {
@@ -563,6 +687,7 @@ impl App {
         w.set_detail_title("".into());
         w.set_photos_message("Open an event to see its photos.".into());
         w.set_event_problem("".into());
+        w.set_lost_text("".into());
         w.set_summary("No event open".into());
         w.set_checks_text("".into());
         w.set_table_rows(ModelRc::default());
@@ -572,7 +697,7 @@ impl App {
 
     fn open_event(&mut self, index: i32) {
         let Some(w) = self.window.upgrade() else { return };
-        let Some(folder) = usize::try_from(index).ok().and_then(|i| self.events.get(i)).cloned()
+        let Some(entry) = usize::try_from(index).ok().and_then(|i| self.entries.get(i)).cloned()
         else {
             return;
         };
@@ -583,18 +708,16 @@ impl App {
         w.set_event_loading(true);
         w.set_preview_open(false);
         w.invoke_focus_main();
-        self.open = Some(folder.path.clone());
+        self.open = Some(entry.key.clone());
         self.opening += 1;
         let generation = self.opening;
         let grouping = self.settings.group_suffixes;
         let store =
             self.settings.archive_root.as_ref().map(|a| ProjectStore::new(a, self.guard.clone()));
         // Changes not saved yet (the folder was away) are newer than the file: show them.
-        let unsaved = self
-            .pending
-            .latest(&folder.path)
-            .map(|(project, path)| (project.clone(), path.cloned()));
-        tracing::info!("opening {}", folder.path.display());
+        let unsaved =
+            self.pending.latest(&entry.key).map(|(project, path)| (project.clone(), path.cloned()));
+        tracing::info!("opening {}", entry.key.display());
         let scans_root = self.settings.scans_root.clone();
         thread::spawn(move || {
             let result = (|| {
@@ -609,7 +732,10 @@ impl App {
                 };
                 // The event's project: changes not saved yet (the folder was away) are newer
                 // than its file.
-                let found = index.find(&folder.name);
+                let found = match &entry.target {
+                    Target::Folder(f) => index.find(&f.name),
+                    Target::Project(id) => index.find_id(id),
+                };
                 let mut project = match found {
                     Some((path, p)) => ProjectLink {
                         path: Some(path.clone()),
@@ -626,17 +752,30 @@ impl App {
                     }
                     current = Some(unsaved);
                 }
+                let (folder, is_home) = match &entry.target {
+                    Target::Folder(f) => (f.clone(), true),
+                    Target::Project(_) => {
+                        let p =
+                            current.as_ref().ok_or("This event's project file was not found.")?;
+                        let root =
+                            scans_root.as_deref().ok_or("Choose the scans root in Settings.")?;
+                        let main = main_folder(p, root).ok_or("This event has no photos.")?;
+                        (main, false)
+                    }
+                };
                 let sources = sources_to_load(&folder, current.as_ref(), scans_root.as_deref());
                 let loaded = load_sources(&sources, grouping, |paths| reader.read(paths))?;
                 let saved = current.as_ref().map(|p| p.items.as_slice()).unwrap_or_default();
-                let reconciled = reconcile_loaded(&loaded, true, saved);
+                let reconciled = reconcile_loaded(&loaded, is_home, saved);
                 let all: Vec<&ProjectFile> = index.projects.iter().map(|(_, p)| p).collect();
                 let claims = claims_for(&all, current.as_ref(), &folder.name);
+                let this_id = current.as_ref().map(|p| p.id.clone());
                 let this = folder_key(&folder.name);
                 let vocabulary = Vocabulary::gather(
                     index
                         .projects
                         .iter()
+                        .filter(|(_, p)| Some(&p.id) != this_id.as_ref())
                         .filter(|(_, p)| p.home.as_deref().map(folder_key) != Some(this.clone()))
                         .filter_map(|(_, p)| p.event.as_ref()),
                 );
@@ -644,6 +783,9 @@ impl App {
                     loaded,
                     reconciled,
                     project,
+                    key: entry.key.clone(),
+                    status_key: entry.status_key.clone(),
+                    name: entry.name.clone(),
                     existed: current.is_some(),
                     index_problem,
                     event: current.as_ref().and_then(|p| p.event.clone()),
@@ -683,6 +825,9 @@ impl App {
             loaded,
             reconciled,
             project,
+            key,
+            status_key,
+            name,
             existed,
             index_problem,
             event,
@@ -697,7 +842,6 @@ impl App {
         let dating = dating.unwrap_or_else(|| {
             DatingFields::suggested(&loaded.suggestion, self.settings.default_interval)
         });
-        let name = loaded.folder.name.clone();
         if let Some(e) = index_problem {
             self.add_notice(format!(
                 "The project files could not be read ({e}). Changes to {name} may not be saved."
@@ -740,10 +884,18 @@ impl App {
                 .collect(),
         ));
         w.set_event_open(true);
-        w.set_event_folder(loaded.folder.name.as_str().into());
+        let folders: Vec<&str> = loaded.sources.iter().map(|s| s.folder.name.as_str()).collect();
+        w.set_event_folder(
+            if membership.is_home {
+                loaded.folder.name.clone()
+            } else {
+                format!("Photos from {}", folders.join(", "))
+            }
+            .into(),
+        );
         w.set_event_problem(loaded.metadata_problem.clone().unwrap_or_default().into());
         w.set_can_edit(project.can_update);
-        let unsaved = self.pending.has_failed(&loaded.folder.path);
+        let unsaved = self.pending.has_failed(&key);
         w.set_save_state(
             if unsaved {
                 "Not saved"
@@ -756,7 +908,12 @@ impl App {
         );
 
         let rules = Rules::from_settings(&self.settings);
+        let lost = claims.in_no_event.clone();
+        let all_moved = membership.is_home && !membership.taken.is_empty();
         let mut view = EventView::new(loaded, reconciled, project, info, dating, rules, generation);
+        view.key = key;
+        view.status_key = status_key;
+        view.name = name;
         view.vocabulary = vocabulary;
         view.export = export;
         view.membership = membership;
@@ -767,15 +924,23 @@ impl App {
         view.set_viewport(0.0, self.grid_size.0, self.grid_size.1);
         view.table.set_viewport(0.0, self.table_view_height);
         w.set_photos_message(
-            if view.len() == 0 { "This folder has no JPEG, TIFF or PNG scans." } else { "" }.into(),
+            if view.len() > 0 {
+                ""
+            } else if all_moved {
+                "All of this folder's photos have been moved to other events."
+            } else {
+                "This folder has no JPEG, TIFF or PNG scans."
+            }
+            .into(),
         );
         // Exported events: "changed since export" with today's settings.
         if view.export.is_some() {
             let status = exporting::list_status(&view.project_file());
-            self.statuses.insert(folder_key(&view.loaded.folder.name), status);
+            self.statuses.insert(view.status_key.clone(), status);
             self.show_event_rows();
         }
         self.view = Some(view);
+        w.set_lost_text(lost_text(&lost).into());
         self.validate_note = false;
         self.drafts = forms::Drafts::default();
         self.show_event_form();
@@ -784,7 +949,7 @@ impl App {
         self.refresh_grid();
         self.request_thumbs();
         if let Some(v) = &self.view {
-            tracing::info!("opened {}: {}", v.loaded.folder.path.display(), w.get_summary());
+            tracing::info!("opened {}: {}", v.key.display(), w.get_summary());
         }
         if unsaved {
             self.retry_saves();
@@ -1074,7 +1239,8 @@ impl App {
 
     fn save_project(&mut self) {
         let (Some(w), Some(view)) = (self.window.upgrade(), self.view.as_ref()) else { return };
-        let (Some(archive), Some(scans)) = (&self.settings.archive_root, &self.settings.scans_root)
+        let (Some(archive), Some(scans)) =
+            (self.settings.archive_root.clone(), self.settings.scans_root.clone())
         else {
             w.set_save_state("Not saved: choose the archive root in Settings".into());
             return;
@@ -1082,20 +1248,20 @@ impl App {
         let project = view.project_file();
         // Exported, changed since, unfinished: shown in the events list as it changes.
         let status = exporting::list_status(&project);
-        let key = folder_key(&view.loaded.folder.name);
+        let key = view.status_key.clone();
         if status != 1 && self.statuses.get(&key) != Some(&status) {
             self.statuses.insert(key, status);
             self.show_event_rows();
         }
         let Some(view) = self.view.as_ref() else { return };
         let job = SaveJob {
-            event: view.loaded.folder.path.clone(),
-            folder_name: view.loaded.folder.name.clone(),
+            event: view.key.clone(),
+            folder_name: view.name.clone(),
             path: view.project.path.clone(),
             project,
-            store: ProjectStore::new(archive, self.guard.clone()),
+            store: ProjectStore::new(&archive, self.guard.clone()),
             source_dir: view.loaded.folder.path.clone(),
-            scans_root: scans.clone(),
+            scans_root: scans,
             seq: 0,
         };
         let job = self.pending.send(job);
@@ -1118,15 +1284,16 @@ impl App {
     }
 
     fn project_saved(&mut self, event: PathBuf, seq: u64, result: SaveResult) {
-        let name = event.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let is_open = self.view.as_ref().is_some_and(|v| v.loaded.folder.path == event);
+        let name = self.pending.name(&event).unwrap_or_default();
+        let is_open = self.view.as_ref().is_some_and(|v| v.key == event);
+        let status_key = self.view.as_ref().filter(|_| is_open).map(|v| v.status_key.clone());
         if let Ok((path, id)) = &result {
             if is_open && let Some(view) = self.view.as_mut() {
                 view.project.path = Some(path.clone());
                 view.project.id = Some(id.clone());
             }
             if let std::collections::hash_map::Entry::Vacant(e) =
-                self.statuses.entry(folder_key(&name))
+                self.statuses.entry(status_key.unwrap_or_else(|| folder_key(&name)))
             {
                 e.insert(1);
                 self.show_event_rows();
@@ -1158,6 +1325,7 @@ impl App {
             }
         };
         self.update_retry_timer();
+        self.move_save_finished();
         let Some(w) = self.window.upgrade() else { return };
         if is_open {
             w.set_save_state(state.into());
@@ -1258,6 +1426,9 @@ impl App {
             }
             "validate" => self.validate_event(),
             "export" => self.open_export(),
+            "move-to" => self.open_move_to(),
+            "add-from" => self.open_add_from(),
+            "bring-back" => self.open_bring_back(),
             "delete-anchor" => {
                 self.drafts.anchor = None;
                 self.edit(|a, sel| a.remove_anchors(sel));
@@ -1598,13 +1769,15 @@ impl App {
         }
         if scans_changed {
             self.close_event();
-            self.events.clear();
+            self.folders.clear();
+            self.listed.clear();
+            self.entries.clear();
         }
         self.refresh_events();
         if grouping_changed
             && !scans_changed
             && let Some(i) =
-                self.open.as_ref().and_then(|p| self.events.iter().position(|e| &e.path == p))
+                self.open.as_ref().and_then(|p| self.entries.iter().position(|e| &e.key == p))
         {
             self.open_event(i as i32);
         }
@@ -1747,6 +1920,59 @@ fn reconciled_notice(event: &str, added: &[String], missing: &[String]) -> Optio
 mod tests {
     use super::*;
 
+    /// Phase 5c: the events list has every scan folder and every event made by moving photos
+    /// that still has photos, in name order, with a note where there is something to say.
+    #[test]
+    fn the_events_list_shows_moved_events_and_photos_in_no_event() {
+        let folder = |name: &str| EventFolder { name: name.into(), path: PathBuf::from(name) };
+        let project = |id: &str, home: Option<&str>, name: &str| Listed {
+            id: id.into(),
+            path: PathBuf::from(format!("{id}.rgscan.json")),
+            home: home.map(str::to_string),
+            name: name.into(),
+            items: 2,
+            taken: 0,
+            sources: vec!["2009-06 Trip".into()],
+            in_no_event: 0,
+        };
+        let folders = [folder("2009-06 Trip"), folder("2010 Party"), folder("1987 Christmas")];
+        let mut trip = project("trip", Some("2009-06 Trip"), "Trip");
+        trip.in_no_event = 3;
+        let mut party = project("party", Some("2010 Party"), "Party");
+        party.items = 0;
+        party.taken = 4;
+        let beach = project("beach", None, "2009-06 Beach day");
+        let mut empty = project("empty", None, "Emptied");
+        empty.items = 0;
+        let entries = list_entries(&folders, &[trip, party, beach, empty]);
+        let rows: Vec<(&str, i32, &str, bool)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind, e.note.as_str(), e.note_warning))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1987 Christmas", 0, "", false),
+                ("2009-06 Beach day", 1, "Photos from 2009-06 Trip", false),
+                ("2009-06 Trip", 0, "3 photos in no event", true),
+                ("2010 Party", 2, "All photos moved", false),
+            ]
+        );
+        assert_eq!(entries[1].target, Target::Project("beach".into()));
+        assert_eq!(entries[1].key, PathBuf::from("beach.rgscan.json"));
+        assert_eq!(entries[1].status_key, "#beach");
+        assert_eq!(entries[2].key, PathBuf::from("2009-06 Trip"));
+
+        assert_eq!(lost_text(&[]), "");
+        assert_eq!(
+            lost_text(&["a.jpg".into()]),
+            "1 photo moved out of this folder's event is in no event now: a.jpg."
+        );
+        assert_eq!(
+            lost_text(&["a.jpg".into(), "b.jpg".into()]),
+            "2 photos moved out of this folder's event are in no event now: a.jpg, b.jpg."
+        );
+    }
     #[test]
     fn loose_scans_warning_reads_well() {
         assert_eq!(loose_scans_warning(0), "");

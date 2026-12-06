@@ -110,16 +110,25 @@ pub fn folder_path(scans_root: &Path, folder: &str) -> PathBuf {
         .fold(scans_root.to_path_buf(), |p, part| p.join(part))
 }
 
-/// The folders to read for the home event of `folder`, whose project is `project` (if it has
-/// one yet): the folder itself without the photos moved to other events, then the folder of
-/// each photo moved into the event, with only those photos.
+/// The folders to read for an event. `folder` is its main folder: its home folder, or for an
+/// event made by moving photos (no home folder) the first of its folders ([`main_folder`]).
+/// `project` is its project, if it has one yet. The home folder is read without the photos
+/// moved to other events; every other folder with only the event's photos.
 pub fn sources_to_load(
     folder: &EventFolder,
     project: Option<&ProjectFile>,
     scans_root: Option<&Path>,
 ) -> Vec<SourceToLoad> {
     let fold = |f: &str| folder_key(f, CASE_INSENSITIVE);
+    let files_in = |p: &ProjectFile, folder: &str| -> HashSet<String> {
+        p.items
+            .iter()
+            .filter(|r| fold(p.folder_of(r)) == fold(folder))
+            .map(|r| r.file.clone())
+            .collect()
+    };
     let keep = match project {
+        Some(p) if p.home.is_none() => Keep::Only(files_in(p, &folder.name)),
         Some(p) if !p.taken.is_empty() => Keep::AllBut(p.taken.iter().cloned().collect()),
         _ => Keep::All,
     };
@@ -131,18 +140,19 @@ pub fn sources_to_load(
         {
             continue;
         }
-        let files = p
-            .items
-            .iter()
-            .filter(|r| r.folder.as_deref().is_some_and(|f| fold(f) == fold(&s.folder)))
-            .map(|r| r.file.clone())
-            .collect();
         sources.push(SourceToLoad {
             folder: EventFolder { name: s.folder.clone(), path: folder_path(root, &s.folder) },
-            keep: Keep::Only(files),
+            keep: Keep::Only(files_in(p, &s.folder)),
         });
     }
     sources
+}
+
+/// The main folder of an event's project: its home folder, or the first of its folders.
+pub fn main_folder(project: &ProjectFile, scans_root: &Path) -> Option<EventFolder> {
+    let name =
+        project.home.clone().or_else(|| project.sources.first().map(|s| s.folder.clone()))?;
+    Some(EventFolder { path: folder_path(scans_root, &name), name })
 }
 
 /// Loads the event of one scan folder, with all its items.

@@ -164,6 +164,13 @@ pub struct EventView {
     pub standing: Option<Standing>,
     pub selection: Selection,
     pub project: ProjectLink,
+    /// Which event this is, for saves and the export: its folder's path for a folder's own event,
+    /// its project file for an event made by moving photos.
+    pub key: PathBuf,
+    /// Its key in the events list's statuses.
+    pub status_key: String,
+    /// Its name in messages: the folder, or the event's name.
+    pub name: String,
     /// Generation of the thumbnail and preview jobs for this event.
     pub generation: u64,
     thumbs: HashMap<String, Thumb>,
@@ -335,6 +342,9 @@ impl EventView {
         generation: u64,
     ) -> Self {
         let arrangement = Arrangement::new(reconciled.entries, dating);
+        let key = loaded.folder.path.clone();
+        let status_key = folder_key(&loaded.folder.name, CASE_INSENSITIVE);
+        let name = loaded.folder.name.clone();
         let mut view = Self {
             loaded,
             arrangement,
@@ -352,6 +362,9 @@ impl EventView {
             claims: Claims::default(),
             selection: Selection::default(),
             project,
+            key,
+            status_key,
+            name,
             generation,
             thumbs: HashMap::new(),
             failed: HashSet::new(),

@@ -20,6 +20,7 @@ mod exiftool_service;
 mod exit_reason;
 mod export_run;
 mod logging;
+mod moving;
 mod preview_table;
 mod renderer;
 mod saving;

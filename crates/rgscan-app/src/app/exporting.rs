@@ -244,7 +244,7 @@ impl App {
         self.export_checks += 1;
         let generation = self.export_checks;
         self.export = Some(Session {
-            event: view.loaded.folder.path.clone(),
+            event: view.key.clone(),
             generation,
             next: Next::None,
             cancel: None,
@@ -495,7 +495,7 @@ impl App {
             if job.resume.is_some() { "resumed" } else { "started" }
         );
         let cancel = Arc::new(AtomicBool::new(false));
-        let event = view.loaded.folder.path.clone();
+        let event = view.key.clone();
         self.set_running(cancel.clone(), "Starting ExifTool…");
         let exiftool = self.settings.exiftool_path.clone();
         let spawned = thread::Builder::new().name("export".into()).spawn(move || {
@@ -551,7 +551,7 @@ impl App {
             record,
             fault: false,
         };
-        let event = view.loaded.folder.path.clone();
+        let event = view.key.clone();
         self.set_running(Arc::new(AtomicBool::new(false)), "Renaming the folder…");
         thread::spawn(move || {
             let for_records = event.clone();
@@ -577,7 +577,7 @@ impl App {
     /// The export record changed (started, ended): saved in the event's project file.
     fn export_recorded(&mut self, event: PathBuf, record: ExportRecord) {
         let Some(view) = self.view.as_mut() else { return };
-        if view.loaded.folder.path != event {
+        if view.key != event {
             tracing::warn!(
                 "export record for {} not saved: the event is not open",
                 event.display()

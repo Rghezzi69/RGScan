@@ -15,11 +15,18 @@ global Colours {
     out property <color> ok: #0f7b0f;
 }
 
-// One scan folder in the events list. status: 0 new, 1 in progress (it has a project file),
-// 2 exported, 3 changed since export, 4 export unfinished (Phase 4d).
+// One event in the events list: a scan folder's own event, or an event made by moving photos
+// (Phase 5c). status: 0 new, 1 in progress (it has a project file),
+// 2 exported, 3 changed since export, 4 export unfinished (Phase 4d). kind: 0 a scan folder,
+// 1 an event made by moving photos, 2 a folder whose photos have all moved. note: a second
+// line ("Photos from …", "All photos moved", "3 photos in no event"); note-warning: shown as a
+// warning.
 export struct EventRow {
     name: string,
     status: int,
+    kind: int,
+    note: string,
+    note-warning: bool,
 }
 
 // One visible tile of the photo grid. `index` is the item's position in the event; only the
@@ -839,6 +846,131 @@ component CloseQuestion inherits Rectangle {
     }
 }
 
+// Moving photos (Phase 5c): Move to (a new event or an existing one), Add photos from…, and
+// Bring back. One dialog: the choices (if any), a name for a new event, what will happen, and
+// the button that does it.
+component MoveDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <[string]> choices;
+    in-out property <int> choice;
+    in property <bool> asks-name;
+    in-out property <string> name;
+    in property <string> problem;
+    in property <string> ok-label;
+    in property <bool> can-ok;
+    callback chosen(int);
+    callback name-edited();
+    callback ok();
+    callback cancel();
+
+    background: #00000066;
+    TouchArea { }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    init => { keys.focus(); }
+
+    Rectangle {
+        width: min(560px, root.width - 32px);
+        height: layout.preferred-height;
+        border-radius: 8px;
+        background: Palette.alternate-background;
+        border-width: 1px;
+        border-color: Palette.border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000055;
+        accessible-role: groupbox;
+        accessible-label: root.title;
+
+        layout := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            Text {
+                text: root.title;
+                font-size: 1.15rem;
+                font-weight: 600;
+                color: Palette.foreground;
+            }
+            if root.choices.length > 0: Rectangle {
+                height: min(root.choices.length, 8) * 30px + 4px;
+                border-width: 1px;
+                border-color: Palette.border;
+                border-radius: 4px;
+                ListView {
+                    for choice[i] in root.choices: Rectangle {
+                        height: 30px;
+                        background: i == root.choice ? Palette.selection-background
+                            : choice-touch.has-hover ? Palette.foreground.with-alpha(0.08)
+                            : transparent;
+                        accessible-role: list-item;
+                        accessible-label: choice;
+                        accessible-item-selected: i == root.choice;
+                        accessible-action-default => { root.chosen(i); }
+                        Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            text: choice;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            color: i == root.choice ? Palette.selection-foreground
+                                : Palette.foreground;
+                        }
+                        choice-touch := TouchArea {
+                            clicked => { root.chosen(i); }
+                        }
+                    }
+                }
+            }
+            if root.asks-name: VerticalLayout {
+                spacing: 4px;
+                FieldLabel { text: "Name of the new event"; }
+                LineEdit {
+                    text <=> root.name;
+                    edited => { root.name-edited(); }
+                    accepted => {
+                        if (root.can-ok) {
+                            root.ok();
+                        }
+                    }
+                }
+            }
+            Text {
+                text: root.text;
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+            if root.problem != "": Text {
+                text: root.problem;
+                wrap: word-wrap;
+                color: Colours.error;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+                Button {
+                    text: root.ok-label;
+                    primary: true;
+                    enabled: root.can-ok;
+                    clicked => { root.ok(); }
+                }
+            }
+        }
+    }
+}
+
 // A short scrolling list of errors or warnings in the export dialog.
 component IssueList inherits Rectangle {
     in property <[string]> items;
@@ -1035,12 +1167,13 @@ component EventsPane inherits Rectangle {
         ListView {
             vertical-stretch: 1;
             for event[i] in root.events: Rectangle {
-                height: 30px;
+                height: event.note == "" ? 30px : 46px;
                 border-radius: 4px;
                 background: i == root.selected ? Palette.selection-background
                     : row-touch.has-hover ? Palette.foreground.with-alpha(0.08) : transparent;
                 accessible-role: list-item;
-                accessible-label: event.name + ", " + StatusNames.of(event.status);
+                accessible-label: event.name + ", " + StatusNames.of(event.status)
+                    + (event.note == "" ? "" : ", " + event.note);
                 accessible-item-selected: i == root.selected;
                 accessible-action-default => { root.open-event(i); }
                 HorizontalLayout {
@@ -1051,12 +1184,33 @@ component EventsPane inherits Rectangle {
                         alignment: center;
                         EventStatus { status: event.status; }
                     }
-                    Text {
-                        text: event.name;
-                        overflow: elide;
+                    VerticalLayout {
+                        alignment: center;
                         horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        color: i == root.selected ? Palette.selection-foreground : Palette.foreground;
+                        Text {
+                            text: event.name;
+                            overflow: elide;
+                            font-italic: event.kind == 1;
+                            color: i == root.selected ? Palette.selection-foreground
+                                : event.kind == 2 ? Palette.foreground.with-alpha(0.55)
+                                : Palette.foreground;
+                        }
+                        if event.note != "": HorizontalLayout {
+                            spacing: 4px;
+                            if event.note-warning: VerticalLayout {
+                                alignment: center;
+                                WarningSign { }
+                            }
+                            Text {
+                                text: event.note;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                font-size: 0.85rem;
+                                color: i == root.selected ? Palette.selection-foreground
+                                    : event.note-warning ? Colours.warning
+                                    : Palette.foreground.with-alpha(0.6);
+                            }
+                        }
                     }
                 }
                 row-touch := TouchArea {
@@ -1817,6 +1971,24 @@ export component MainWindow inherits Window {
     in property <string> export-label: "Export…";
     in property <bool> can-export;
 
+    // Moving photos (Phase 5c). lost-text: photos moved out of this folder's event that no
+    // event has ("" if none), shown with Bring back.
+    in property <string> lost-text;
+    in property <bool> move-open;
+    in property <string> move-title;
+    in property <string> move-text;
+    in property <[string]> move-choices;
+    in-out property <int> move-choice;
+    in property <bool> move-asks-name;
+    in-out property <string> move-name;
+    in property <string> move-problem;
+    in property <string> move-ok-label;
+    in property <bool> move-can-ok;
+    callback move-chosen(int);
+    callback move-name-edited();
+    callback move-ok();
+    callback move-cancel();
+
     // The preview table, shown instead of the grid.
     in property <bool> table-mode;
     in property <[TableRow]> table-rows;
@@ -1880,7 +2052,7 @@ export component MainWindow inherits Window {
     callback grid-context(index: int, x: length, y: length);
     // Toolbar and menu commands: "exclude", "rotate-right", "rotate-left", "rotate-180",
     // "rotate-reset", the same with "-all", "undo", "redo", "preview", "delete-anchor",
-    // "validate", "export".
+    // "validate", "export", "move-to", "add-from", "bring-back".
     callback command(name: string);
     // Thumbnails (false) or the preview table (true).
     callback show-table(on: bool);
@@ -1914,7 +2086,8 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(event) => {
-            if (root.dialog-open || root.close-question-open || ExportForm.stage != 0) {
+            if (root.dialog-open || root.close-question-open || root.move-open
+                || ExportForm.stage != 0) {
                 return reject;
             }
             if (event.text == Key.F5) {
@@ -2035,6 +2208,11 @@ export component MainWindow inherits Window {
                             }
                             if root.event-open: Rectangle { width: 6px; }
                             if root.event-open: Button {
+                                text: "Add photos from…";
+                                enabled: root.can-edit;
+                                clicked => { root.command("add-from"); }
+                            }
+                            if root.event-open: Button {
                                 text: "Validate";
                                 clicked => { root.command("validate"); keys.focus(); }
                             }
@@ -2080,6 +2258,12 @@ export component MainWindow inherits Window {
                             }
                             Rectangle { width: 6px; }
                             Button {
+                                text: "Move to…";
+                                enabled: root.can-edit && root.has-selection;
+                                clicked => { root.command("move-to"); }
+                            }
+                            Rectangle { width: 6px; }
+                            Button {
                                 text: "Undo";
                                 enabled: root.can-edit && root.can-undo;
                                 clicked => { root.command("undo"); keys.focus(); }
@@ -2090,6 +2274,25 @@ export component MainWindow inherits Window {
                                 clicked => { root.command("redo"); keys.focus(); }
                             }
                             Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.event-open && root.lost-text != "": HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                WarningSign { }
+                            }
+                            Text {
+                                text: root.lost-text;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                color: Colours.warning;
+                            }
+                            Button {
+                                text: "Bring back to this event…";
+                                enabled: root.can-edit;
+                                clicked => { root.command("bring-back"); }
+                            }
                         }
                         if root.photos-message != "": Note {
                             text: root.photos-message;
@@ -2116,6 +2319,17 @@ export component MainWindow inherits Window {
                                         title: "Delete anchor";
                                         enabled: root.can-edit && root.selection-has-anchor;
                                         activated => { root.command("delete-anchor"); }
+                                    }
+                                    MenuSeparator { }
+                                    MenuItem {
+                                        title: "Move to…";
+                                        enabled: root.can-edit && root.has-selection;
+                                        activated => { root.command("move-to"); }
+                                    }
+                                    MenuItem {
+                                        title: "Add photos from…";
+                                        enabled: root.can-edit;
+                                        activated => { root.command("add-from"); }
                                     }
                                     MenuSeparator { }
                                     MenuItem {
@@ -2352,6 +2566,27 @@ export component MainWindow inherits Window {
     if ExportForm.stage != 0: ExportDialog {
         width: root.width;
         height: root.height;
+    }
+
+    if root.move-open: MoveDialog {
+        width: root.width;
+        height: root.height;
+        title: root.move-title;
+        text: root.move-text;
+        choices: root.move-choices;
+        choice <=> root.move-choice;
+        asks-name: root.move-asks-name;
+        name <=> root.move-name;
+        problem: root.move-problem;
+        ok-label: root.move-ok-label;
+        can-ok: root.move-can-ok;
+        chosen(i) => { root.move-chosen(i); }
+        name-edited => { root.move-name-edited(); }
+        ok => { root.move-ok(); }
+        cancel => {
+            root.move-cancel();
+            keys.focus();
+        }
     }
 
     if root.close-question-open: CloseQuestion {
